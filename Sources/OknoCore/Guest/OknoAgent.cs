@@ -1294,6 +1294,7 @@ class Agent : ApplicationContext
     void SendWindows()
     {
         var list = new List<object[]>();
+        var grips = new Dictionary<long, List<Native.Rect>>();
         IntPtr front = Native.GetForegroundWindow();
         pass++;
         AddStart(list, ref front);
@@ -1326,8 +1327,19 @@ class Agent : ApplicationContext
             if (Native.DwmGetWindowAttribute(window, 9, out r, 16) != 0) r = o;
             int w = r.R - r.L, h = r.B - r.T;
             if (w <= 1 || h <= 1) return true;
-            // Тени и подсветку краёв такие программы, как 1С, рисуют узкими полупрозрачными окнами. На Mac тень своя.
-            if (!iconic && (ex & 0x80000) != 0 && !caption && title.Length == 0 && Math.Min(w, h) <= Native.GetDpiForWindow(window) / 4) return true;
+            // Тени и подсветку краёв такие программы, как 1С, рисуют узкими полупрозрачными окнами. На Mac тень своя,
+            // но за эти полоски окно растягивают: запоминаем их как его края.
+            if (!iconic && (ex & 0x80000) != 0 && !caption && title.Length == 0 && Math.Min(w, h) <= Native.GetDpiForWindow(window) / 4)
+            {
+                long owner = Native.GetWindow(window, 4).ToInt64();
+                if (owner != 0)
+                {
+                    List<Native.Rect> strips;
+                    if (!grips.TryGetValue(owner, out strips)) grips[owner] = strips = new List<Native.Rect>();
+                    strips.Add(r);
+                }
+                return true;
+            }
             // Рамка вокруг окна не видна, но за неё его растягивают.
             bool zoomed = Native.IsZoomed(window);
             if (popup && (ex & 0x200000) != 0)
@@ -1340,6 +1352,20 @@ class Agent : ApplicationContext
                 r.L, r.T, w, h, Math.Min(o.L, r.L), Math.Min(o.T, r.T), Math.Max(o.R, r.R) - Math.Min(o.L, r.L), Math.Max(o.B, r.B) - Math.Min(o.T, r.T), title.ToString() });
             return true;
         }, IntPtr.Zero);
+        foreach (var item in list)
+        {
+            List<Native.Rect> strips;
+            if (((int)item[1] & 6) != 0 || !grips.TryGetValue((long)item[0], out strips)) continue;
+            int left = (int)item[6], top = (int)item[7], right = left + (int)item[8], bottom = top + (int)item[9];
+            int x = left, y = top, x2 = right, y2 = bottom;
+            foreach (var s in strips)
+            {
+                // Только полоски, прилегающие к самому окну.
+                if (s.R < left || s.L > right || s.B < top || s.T > bottom) continue;
+                x = Math.Min(x, s.L); y = Math.Min(y, s.T); x2 = Math.Max(x2, s.R); y2 = Math.Max(y2, s.B);
+            }
+            item[6] = x; item[7] = y; item[8] = x2 - x; item[9] = y2 - y;
+        }
         foreach (var gone in edges.Where(e => e.Value.Seen != pass).Select(e => e.Key).ToList()) edges.Remove(gone);
         var message = new Dictionary<string, object> {
             { "t", "windows" }, { "w", Native.GetSystemMetrics(0) }, { "h", Native.GetSystemMetrics(1) },
