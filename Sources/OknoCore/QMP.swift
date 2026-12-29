@@ -52,4 +52,11 @@ public enum QMP {
         _ = try send("qmp_capabilities", nil)
         return try send(command, arguments)
     }
+
+    /// Сколько байт гость прочитал с диска.
+    public static func bytesRead(_ device: String, socket: String) throws -> Int {
+        let all = try execute("query-blockstats", socket: socket) as? [[String: Any]] ?? []
+        let stats = all.first { $0["device"] as? String == device }?["stats"] as? [String: Any]
+        return (stats?["rd_bytes"] as? NSNumber)?.intValue ?? 0
+    }
 }

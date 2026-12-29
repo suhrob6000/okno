@@ -4,7 +4,7 @@ import Foundation
 /// Файл ответов: выбор языка, лицензии, редакции и диска остаётся за пользователем.
 /// Он лишь отключает проверки Secure Boot/TPM, которых в прошивке QEMU нет, и ставит сетевой драйвер.
 public enum AnswerFile {
-    public static func xml(hasDrivers: Bool) -> String {
+    public static func xml(hasDrivers: Bool, account: String? = nil) -> String {
         let checks = ["BypassTPMCheck", "BypassSecureBootCheck"].enumerated().map { i, key in
             command(i + 1, "reg add HKLM\\SYSTEM\\Setup\\LabConfig /v \(key) /t REG_DWORD /d 1 /f")
         }.joined()
@@ -12,6 +12,17 @@ public enum AnswerFile {
         let specialize = hasDrivers
             ? "cmd /c for %d in (D E F G H I J) do if exist %d:\\NetKVM\\w11\\ARM64 pnputil /add-driver %d:\\NetKVM\\w11\\ARM64\\*.inf /install"
             : "reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f"
+        // Местная учётная запись без пароля: штатная возможность файла ответов Windows.
+        let name = (account ?? "").trimmingCharacters(in: .whitespaces)
+        // Проход oobeSystem есть только с местной учётной записью: первая настройка с аккаунтом Microsoft должна идти обычным порядком.
+        let user = name.isEmpty || !VMConfig.validAccount(name) ? "" : """
+          <settings pass="oobeSystem">
+            <component name="Microsoft-Windows-Shell-Setup" \(attributes)>
+              <OOBE><HideOnlineAccountScreens>true</HideOnlineAccountScreens></OOBE>
+              <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Password><Value></Value><PlainText>true</PlainText></Password><Group>Administrators</Group><Name>\(escape(name))</Name></LocalAccount></LocalAccounts></UserAccounts>
+            </component>
+          </settings>
+        """
         return """
         <?xml version="1.0" encoding="utf-8"?>
         <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -26,21 +37,22 @@ public enum AnswerFile {
           </settings>
           <settings pass="specialize">
             <component name="Microsoft-Windows-Deployment" \(attributes)>
-              <RunSynchronous>\(command(1, specialize))</RunSynchronous>
+              <RunSynchronous>\(command(1, specialize))\(command(2, firstLogon))</RunSynchronous>
             </component>
           </settings>
-          <settings pass="oobeSystem">
-            <component name="Microsoft-Windows-Shell-Setup" \(attributes)>
-              <FirstLogonCommands>
-                <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd /c for %d in (D E F G H I J) do if exist %d:\\okno\\install.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %d:\\okno\\install.ps1</CommandLine></SynchronousCommand>
-              </FirstLogonCommands>
-            </component>
-          </settings>
+        \(user)
         </unattend>
         """
     }
 
     private static let attributes = #"processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""#
+
+    /// Драйверы и агент ставятся при первом входе.
+    private static let firstLogon = "reg add HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce /v Okno /d \"cmd /c for %d in (D E F G H I J) do if exist %d:\\okno\\install.ps1 powershell -ExecutionPolicy Bypass -File %d:\\okno\\install.ps1\" /f"
+
+    private static func escape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+    }
 
     private static func command(_ order: Int, _ path: String) -> String {
         "<RunSynchronousCommand wcm:action=\"add\"><Order>\(order)</Order><Path>\(path)</Path></RunSynchronousCommand>"
@@ -58,13 +70,13 @@ public enum AnswerFile {
 
     /// Пересобирает диск с агентом, если он изменился: Windows увидит новую версию и обновит агент.
     public static func refresh(for vm: VMConfig, paths: VMPaths, gpu: URL? = nil) throws {
-        let stamp = try version(gpu) + " \(vm.driversISO != nil) \(vm.token)"
+        let stamp = try version(gpu) + " \(vm.driversISO != nil) \(vm.token)" + (vm.account.map { " " + $0 } ?? "")
         let fm = FileManager.default
         if fm.fileExists(atPath: paths.answerISO.path),
            (try? String(contentsOf: paths.answerVersion, encoding: .utf8)) == stamp { return }
         let new = paths.folder.appendingPathComponent("answer-new.iso")
         try? fm.removeItem(at: new)
-        try buildISO(at: new, hasDrivers: vm.driversISO != nil, token: vm.token, gpu: gpu)
+        try buildISO(at: new, hasDrivers: vm.driversISO != nil, token: vm.token, gpu: gpu, account: vm.installing ? vm.account : nil)
         try? fm.removeItem(at: paths.answerISO)
         try fm.moveItem(at: new, to: paths.answerISO)
         try stamp.write(to: paths.answerVersion, atomically: true, encoding: .utf8)
@@ -79,12 +91,12 @@ public enum AnswerFile {
     }
     private static let guestFiles = ["OknoAgent.cs", "install.ps1"]
 
-    public static func buildISO(at url: URL, hasDrivers: Bool, token: String, gpu: URL? = nil) throws {
+    public static func buildISO(at url: URL, hasDrivers: Bool, token: String, gpu: URL? = nil, account: String? = nil) throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: dir) }
-        try xml(hasDrivers: hasDrivers)
+        try xml(hasDrivers: hasDrivers, account: account)
             .write(to: dir.appendingPathComponent("autounattend.xml"), atomically: true, encoding: .utf8)
         let tools = dir.appendingPathComponent("okno")
         try fm.createDirectory(at: tools, withIntermediateDirectories: true)
@@ -95,7 +107,7 @@ public enum AnswerFile {
             try (Data([0xef, 0xbb, 0xbf]) + body).write(to: tools.appendingPathComponent(name))
         }
         if let gpu { try fm.copyItem(at: gpu, to: tools.appendingPathComponent("gpu3d")) }
-        try JSONSerialization.data(withJSONObject: ["token": token, "port": Int(AgentServer.defaultPort)])
+        try JSONSerialization.data(withJSONObject: ["token": token, "port": Int(AgentServer.defaultPort), "zone": TimeZone.current.identifier])
             .write(to: tools.appendingPathComponent("config.json"))
         try version(gpu).write(to: tools.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
         try Shell.run("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", "OKNO", "-o", url.path, dir.path])

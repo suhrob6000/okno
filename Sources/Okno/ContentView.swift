@@ -185,8 +185,10 @@ struct CreateView: View {
     @State private var vm: VMConfig = {
         var vm = VMConfig(name: "Windows 11", cpus: 4, memoryGB: 6, diskGB: 64, windowsISO: nil, driversISO: nil)
         Host.apply(.performance, to: &vm)
+        if VMConfig.validAccount(NSUserName()) { vm.account = NSUserName() }
         return vm
     }()
+    private var accountOK: Bool { VMConfig.validAccount(vm.account ?? "") }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -205,6 +207,11 @@ struct CreateView: View {
                     ResourceFields(vm: $vm)
                     Stepper("Диск: до \(vm.diskGB) ГБ", value: $vm.diskGB, in: 64...512, step: 16)
                 }
+                Section("Вход в Windows") {
+                    TextField("Имя пользователя", text: Binding(get: { vm.account ?? "" }, set: { vm.account = $0 }))
+                    Text(accountOK ? "Windows создаст местную учётную запись без пароля. Аккаунт Microsoft можно добавить потом в её «Параметрах». Если оставить поле пустым, вход спросит мастер Windows, но в Windows Pro он может принять только рабочий аккаунт."
+                                   : "До 20 знаков, без \" / \\ [ ] : ; | = , + * ? < > @ %").font(.callout).foregroundStyle(accountOK ? Color.secondary : .red)
+                }
                 if let error = store.error { Text(error).foregroundStyle(.red) }
             }
             .formStyle(.grouped)
@@ -217,12 +224,12 @@ struct CreateView: View {
                     Task { if await store.create(vm) { created(vm.id); dismiss() } }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(vm.windowsISO == nil || vm.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(vm.windowsISO == nil || !accountOK || vm.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .disabled(store.busy != nil)
             .padding()
         }
-        .frame(width: 540, height: 580)
+        .frame(width: 540, height: 680)
         .onAppear { store.suggestImages(for: &vm) }
     }
 }

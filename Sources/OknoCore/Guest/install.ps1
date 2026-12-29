@@ -2,6 +2,12 @@
 # а с ключом -AgentOnly — службой OknoUpdate, когда на диске Okno новая версия.
 param([switch]$AgentOnly)
 $ErrorActionPreference = 'Continue'
+# При первом входе Windows может запустить файл без прав администратора: тогда просим их один раз.
+$me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+    exit
+}
 $target = Join-Path $env:ProgramFiles 'Okno'
 New-Item -ItemType Directory -Force $target | Out-Null
 Start-Transcript (Join-Path $target 'install.log') | Out-Null
@@ -21,6 +27,14 @@ if (-not $AgentOnly) {
     powercfg /h off
     powercfg /change monitor-timeout-ac 0
     powercfg /change standby-timeout-ac 0
+    # Часовой пояс как на Mac: мастер Windows может его не спросить. Название переводит библиотека ICU из Windows.
+    try {
+        $zone = (Get-Content (Join-Path $PSScriptRoot 'config.json') -Raw | ConvertFrom-Json).zone
+        Add-Type -Namespace Okno -Name Icu -MemberDefinition '[DllImport("icu.dll", CharSet = CharSet.Unicode, CallingConvention = CallingConvention.Cdecl)] public static extern int ucal_getWindowsTimeZoneID(string id, int length, System.Text.StringBuilder name, int capacity, ref int status);'
+        $name = New-Object Text.StringBuilder 128
+        $status = 0
+        if ([Okno.Icu]::ucal_getWindowsTimeZoneID($zone, $zone.Length, $name, 128, [ref]$status) -gt 0 -and $status -le 0) { tzutil /s "$name" }
+    } catch { Write-Output "Часовой пояс не изменён: $_" }
 }
 
 # Драйвер видеокарты с 3D (подписан Microsoft). Лежит на диске, только когда Okno запустил движок с 3D.

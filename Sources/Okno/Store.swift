@@ -62,7 +62,9 @@ final class Store: ObservableObject {
                 vm.installing = false
                 if message["gpu"] as? Bool == true { vm.display = .virtio }
                 save(vm)
-            }
+                // Новый драйвер экрана работает только с другой видеокартой, поэтому Windows запускается заново.
+                if vm.display == .virtio { restart(vm) }
+            } else if restarting.contains(vm.id) { restart(vm) }   // Windows успела перезагрузиться сама и запрос пропустила
             session.attach(link)
         } else { session.handle(message) }
     }
@@ -344,7 +346,11 @@ final class Store: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
+    private var restarting: Set<UUID> = []
     private func ended(_ vm: VMConfig, status: Int32) {
+        defer {
+            if restarting.remove(vm.id) != nil, status == 0, let fresh = vms.first(where: { $0.id == vm.id }) { start(fresh) }
+        }
         processes[vm.id] = nil
         states[vm.id] = .off
         unlocked.remove(vm.id)
@@ -358,11 +364,13 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Установщик ждёт «Press any key to boot from CD»: нажимаем пробел за пользователя.
+    /// Установщик ждёт «Press any key to boot from CD»: нажимаем пробел за пользователя, пока не начнётся загрузка.
+    /// Когда появится это сообщение, зависит от скорости диска. В самом мастере лишние пробелы уже опасны.
     private func pressAnyKey(_ socket: String) {
         Task.detached {
-            for _ in 0..<12 {
-                try? await Task.sleep(for: .seconds(1))
+            for _ in 0..<180 {
+                try? await Task.sleep(for: .milliseconds(500))
+                if let read = try? QMP.bytesRead("cdwin", socket: socket), read > 24 << 20 { return }
                 _ = try? QMP.execute("send-key", ["keys": [["type": "qcode", "data": "spc"]]], socket: socket)
             }
         }
@@ -381,6 +389,14 @@ final class Store: ObservableObject {
     func pause(_ vm: VMConfig) { send("stop", vm, then: .paused) }
     func resume(_ vm: VMConfig) { send("cont", vm, then: .running) }
     /// Windows на паузе не услышит кнопку питания, поэтому сначала будим.
+    /// Завершает Windows и сразу запускает её с новыми настройками машины.
+    private func restart(_ vm: VMConfig) {
+        restarting.insert(vm.id)
+        Task {
+            try? await Task.sleep(for: .seconds(5))   // установка драйверов дописывает журнал
+            shutdown(vm)
+        }
+    }
     func shutdown(_ vm: VMConfig) {
         guard state(vm) == .paused else { send("system_powerdown", vm); return }
         let socket = paths(vm).socket.path

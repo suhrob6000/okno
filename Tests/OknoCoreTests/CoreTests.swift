@@ -23,8 +23,19 @@ final class CoreTests: XCTestCase {
     func testAnswerFileIsValidXML() throws {
         for drivers in [true, false] {
             let doc = try XMLDocument(xmlString: AnswerFile.xml(hasDrivers: drivers))
-            XCTAssertEqual(doc.rootElement()?.elements(forName: "settings").count, 3)
+            XCTAssertEqual(doc.rootElement()?.elements(forName: "settings").count, 2)
         }
+    }
+
+    func testLocalAccountInAnswerFile() throws {
+        let names = "//*[local-name()='LocalAccount']/*[local-name()='Name']"
+        let doc = try XMLDocument(xmlString: AnswerFile.xml(hasDrivers: true, account: " Иван & Co "))
+        XCTAssertEqual(try doc.nodes(forXPath: names).map(\.stringValue), ["Иван & Co"])
+        for name in [nil, "", "a/b", "Guest"] {
+            XCTAssertEqual(try XMLDocument(xmlString: AnswerFile.xml(hasDrivers: true, account: name)).nodes(forXPath: names).count, 0)
+        }
+        XCTAssertFalse(VMConfig.validAccount(String(repeating: "a", count: 21)))
+        XCTAssertFalse(VMConfig.validAccount("..."))
     }
 
     func testAnswerISOContainsFileAndIsNotARMInstaller() throws {
@@ -246,6 +257,8 @@ final class SharedFolderTests: XCTestCase {
         XCTAssertTrue(own.contains("-vnc"))
         XCTAssertTrue(own.contains { $0.hasPrefix("virtio-ramfb") })
         XCTAssertFalse(own.contains("ramfb"))
+        var ready = vm; ready.display = .virtio   // с virtio-ramfb драйвер viogpudo показывает чёрный экран
+        XCTAssertTrue(try XCTUnwrap(engine.qemu).arguments(for: ready, paths: paths).contains("virtio-gpu-pci"))
     }
 
     func testImportsForeignDiskAndGrowsIt() throws {

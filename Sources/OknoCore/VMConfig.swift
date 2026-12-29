@@ -97,6 +97,14 @@ public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
     public var volumes: Bool?
     public var quietPrint: Bool?
     public var launchers: [Launcher]?
+    /// Имя местной учётной записи Windows; пустое — вход настраивает сам мастер Windows.
+    public var account: String?
+    /// Windows не принимает эти знаки в имени и имена длиннее 20 знаков.
+    public static func validAccount(_ name: String) -> Bool {
+        name.count <= 20 && !name.contains { "\"/\\[]:;|=,+*?<>@%".contains($0) || $0.isNewline }
+            && (name.isEmpty || name.contains { $0 != "." && $0 != " " })
+            && !["administrator", "guest", "system", "администратор", "гость", "none"].contains(name.lowercased())
+    }
     /// nil — разрешение и масштаб подбирает Okno по размеру окна.
     public var screenSize: ScreenSize?
     public var screenScale: Int?

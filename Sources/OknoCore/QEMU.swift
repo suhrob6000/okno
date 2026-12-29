@@ -79,7 +79,7 @@ public struct QEMU: Sendable {
              "-chardev", "spicevmc,id=vdagent,name=vdagent", "-serial", "null", "-serial", "chardev:vdagent"]
         } else {
             // Прошивка UTM не показывает экран через ramfb. virtio-ramfb видна и ей, и Windows без драйверов.
-            ["-device", vm.display == .basic ? (library == nil ? "ramfb" : "virtio-ramfb") : (library == nil ? "virtio-gpu-pci" : "virtio-ramfb") + size,
+            ["-device", vm.display == .basic ? (library == nil ? "ramfb" : "virtio-ramfb") : "virtio-gpu-pci" + size,
              "-display", "none", "-vnc", "unix:\(e(paths.display))"]
         }
         var a = ((engine?.library("qemu-aarch64-softmmu") ?? library).map { [$0] } ?? []) + [
