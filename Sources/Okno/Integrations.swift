@@ -18,7 +18,7 @@ enum LauncherApps {
 
     static func safe(_ name: String) -> String {
         let clean = name.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)).joined(separator: "-").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        return clean.isEmpty ? "Программа" : String(clean.prefix(80))
+        return clean.isEmpty ? String(localized: "Программа") : String(clean.prefix(80))
     }
     static func location(_ launcher: Launcher) -> URL? {
         let apps = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
@@ -50,7 +50,7 @@ enum LauncherApps {
         return app
     }
 
-    private static func writeICNS(_ image: CGImage, to url: URL) -> Bool {
+    static func writeICNS(_ image: CGImage, to url: URL) -> Bool {
         let sizes = [16, 32, 128, 256, 512]
         guard let out = CGImageDestinationCreateWithURL(url as CFURL, UTType.icns.identifier as CFString, sizes.count, nil) else { return false }
         for size in sizes {
@@ -138,14 +138,26 @@ final class Toasts: NSObject, UNUserNotificationCenterDelegate {
     var opened: (UUID) -> Void = { _ in }
     private var center: UNUserNotificationCenter? { Bundle.main.bundlePath.hasSuffix(".app") ? .current() : nil }
 
-    func start() { center?.delegate = self }
-    func show(app: String, texts: [String], vm: UUID) {
+    /// Кнопки уведомления о нехватке памяти: машина и надо ли завершить её работу.
+    var relief: (UUID, _ off: Bool) -> Void = { _, _ in }
+
+    func start() {
+        center?.delegate = self
+        let actions = [UNNotificationAction(identifier: "pause", title: String(localized: "Поставить на паузу")),
+                       UNNotificationAction(identifier: "off", title: String(localized: "Завершить работу"))]
+        center?.setNotificationCategories([UNNotificationCategory(identifier: "memory", actions: actions, intentIdentifiers: [])])
+    }
+    func offerRelief(_ vm: VMConfig) {
+        show(app: vm.name, texts: [String(localized: "Mac не хватает памяти"), String(localized: "На паузе программы в «\(vm.name)» останутся открытыми, а macOS сможет занять часть её памяти. Завершение работы освободит всю.")], vm: vm.id, category: "memory")
+    }
+    func show(app: String, texts: [String], vm: UUID, category: String = "") {
         guard let center else { return }
         let content = UNMutableNotificationContent()
         content.title = texts.first ?? app
         content.subtitle = app
         content.body = texts.dropFirst().joined(separator: "\n")
         content.sound = .default
+        content.categoryIdentifier = category
         content.userInfo = ["vm": vm.uuidString]
         Task {
             // Проверочная сборка не показывает запрос разрешения.
@@ -158,7 +170,8 @@ final class Toasts: NSObject, UNUserNotificationCenterDelegate {
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let id = (response.notification.request.content.userInfo["vm"] as? String).flatMap(UUID.init(uuidString:))
-        if let id { await MainActor.run { opened(id) } }
+        let action = response.actionIdentifier
+        if let id { await MainActor.run { ["pause", "off"].contains(action) ? relief(id, action == "off") : opened(id) } }
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .sound] }
 }

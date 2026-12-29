@@ -2,6 +2,9 @@
 # а с ключом -AgentOnly — службой OknoUpdate, когда на диске Okno новая версия.
 param([switch]$AgentOnly)
 $ErrorActionPreference = 'Continue'
+# Тексты для человека: по-русски в русской Windows, иначе по-английски.
+$russian = [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'ru'
+function T($ru, $en) { if ($russian) { $ru } else { $en } }
 # При первом входе Windows может запустить файл без прав администратора: тогда просим их один раз.
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -22,6 +25,27 @@ if (-not $AgentOnly) {
             }
         }
     }
+    # Экран «Параметры конфиденциальности» файл ответов пропустил: всё необязательное выключаем и помечаем его пройденным.
+    # Поменять можно в «Параметрах» Windows. Без нашей учётной записи этот экран показывает сама Windows.
+    $oobe = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE'
+    if ((Get-ItemProperty $oobe -ErrorAction SilentlyContinue).DisablePrivacyExperience -eq 1) {
+        function Off($path, $name, $value, $type = 'DWord') {
+            if (-not (Test-Path $path)) { New-Item -Force $path | Out-Null }
+            Set-ItemProperty $path $name $value -Type $type
+        }
+        $user = 'HKCU:\Software\Microsoft\Windows\CurrentVersion'
+        Off "$user\AdvertisingInfo" Enabled 0
+        Off "$user\Privacy" TailoredExperiencesWithDiagnosticDataEnabled 0
+        Off 'HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy' HasAccepted 0
+        Off 'HKCU:\Software\Microsoft\Input\TIPC' Enabled 0
+        Off "$user\CapabilityAccessManager\ConsentStore\location" Value Deny String
+        Off 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' Value Deny String
+        Off 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' AllowTelemetry 1   # только обязательные данные
+        Off 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE' PrivacyConsentStatus 1
+        Remove-ItemProperty $oobe DisablePrivacyExperience
+    }
+    # Установщик Windows затирает пароль в unattend.xml, но рядом оставляет исходный файл ответов с открытым паролем.
+    Remove-Item "$env:WINDIR\Panther\unattend-original.xml" -Force -ErrorAction SilentlyContinue
     # Максимальная производительность, без гибернации.
     powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
     powercfg /h off
@@ -76,8 +100,8 @@ try {
     if (-not (Get-PrinterPort -Name 'OknoMac' -ErrorAction SilentlyContinue)) {
         Add-PrinterPort -Name 'OknoMac' -PrinterHostAddress '127.0.0.1' -PortNumber 47812 -ErrorAction Stop
     }
-    if (-not (Get-Printer -Name 'Принтер Mac' -ErrorAction SilentlyContinue)) {
-        Add-Printer -Name 'Принтер Mac' -DriverName 'Microsoft Print To PDF' -PortName 'OknoMac' -ErrorAction Stop
+    if (-not (Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.PortName -eq 'OknoMac' })) {
+        Add-Printer -Name (T 'Принтер Mac' 'Mac Printer') -DriverName 'Microsoft Print To PDF' -PortName 'OknoMac' -ErrorAction Stop
     }
 } catch { Write-Output "Принтер Mac не добавлен: $_" }
 
@@ -86,13 +110,14 @@ $csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework*\v4.0.30319\csc.exe" |
 $exe = Join-Path $target 'OknoAgent.exe'
 $new = Join-Path $target 'OknoAgent.new.exe'
 Remove-Item $new -Force -ErrorAction SilentlyContinue
-$source = Join-Path $PSScriptRoot 'OknoAgent.cs'
+$source = 'OknoAgent.cs', 'Seamless.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $common = '/nologo', '/codepage:65001', '/target:winexe', '/optimize+', "/out:$new", '/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Drawing.dll',
     "/lib:$($csc.DirectoryName)\WPF", '/r:UIAutomationClient.dll', '/r:UIAutomationTypes.dll', '/r:WindowsBase.dll'
 # Уведомления Windows доступны через WinRT. Если сборка с ним не удалась, агент работает без них.
 $meta = "$env:WINDIR\System32\WinMetadata"
 $winrt = '/define:WINRT', '/r:System.Runtime.dll', '/r:System.Runtime.WindowsRuntime.dll', '/r:System.Runtime.InteropServices.WindowsRuntime.dll', '/r:System.Threading.Tasks.dll',
     "/r:$meta\Windows.UI.winmd", "/r:$meta\Windows.Foundation.winmd", "/r:$meta\Windows.ApplicationModel.winmd", "/r:$meta\Windows.Data.winmd"
+if ($russian) { $common += '/define:RU' }
 & $csc.FullName $common $winrt $source
 if (-not (Test-Path $new)) { & $csc.FullName $common $source }
 if (Test-Path $new) {
@@ -102,16 +127,16 @@ if (Test-Path $new) {
     Get-ChildItem $target -Filter 'old-*.exe' | Remove-Item -Force -ErrorAction SilentlyContinue
     Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'OknoAgent' "`"$exe`""
     if (-not (Get-Service OknoUpdate -ErrorAction SilentlyContinue)) {
-        New-Service -Name OknoUpdate -DisplayName 'Okno: обновление агента' -BinaryPathName "`"$exe`" /service" -StartupType Automatic
+        New-Service -Name OknoUpdate -DisplayName (T 'Okno: обновление агента' 'Okno: agent update') -BinaryPathName "`"$exe`" /service" -StartupType Automatic
     }
     # Сверка часов с Mac после паузы и сна.
     if (-not (Get-Service OknoTime -ErrorAction SilentlyContinue)) {
-        New-Service -Name OknoTime -DisplayName 'Okno: сверка часов с Mac' -BinaryPathName "`"$exe`" /time" -StartupType Automatic
+        New-Service -Name OknoTime -DisplayName (T 'Okno: сверка часов с Mac' 'Okno: clock sync with Mac') -BinaryPathName "`"$exe`" /time" -StartupType Automatic
     }
     Restart-Service OknoTime -Force
     if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'version.txt') $target -Force }
     if (-not $AgentOnly) { Start-Process explorer.exe "`"$exe`"" }   # через explorer: без прав администратора
 }
 # Драйвер, сменённый на ходу, работает не полностью. Это начало загрузки: терять ещё нечего.
-if ($AgentOnly -and $gpuChanged) { shutdown /r /t 3 /c "Okno: сменился драйвер видеокарты" }
+if ($AgentOnly -and $gpuChanged) { shutdown /r /t 3 /c (T 'Okno: сменился драйвер видеокарты' 'Okno: the graphics driver has changed') }
 Stop-Transcript | Out-Null

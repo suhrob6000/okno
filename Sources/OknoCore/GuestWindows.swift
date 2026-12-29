@@ -35,6 +35,29 @@ public struct GuestDesktop: Equatable, Sendable {
         }
     }
 
+    /// Части прямоугольника, которые не закрыты другими.
+    public static func visible(_ rect: CGRect, under covers: [CGRect]) -> [CGRect] {
+        guard rect.width >= 1, rect.height >= 1 else { return [] }
+        return covers.reduce([rect]) { parts, cover in
+            parts.flatMap { p -> [CGRect] in
+                let c = p.intersection(cover)
+                guard !c.isNull, c.width > 0, c.height > 0 else { return [p] }
+                return [CGRect(x: p.minX, y: p.minY, width: p.width, height: c.minY - p.minY), CGRect(x: p.minX, y: c.maxY, width: p.width, height: p.maxY - c.maxY),
+                        CGRect(x: p.minX, y: c.minY, width: c.minX - p.minX, height: c.height), CGRect(x: c.maxX, y: c.minY, width: p.maxX - c.maxX, height: c.height)]
+                    .filter { $0.width > 0 && $0.height > 0 }
+            }
+        }
+    }
+    /// Чем закрыто каждое окно: видимые части окон над ним.
+    public var covers: [Int: [CGRect]] {
+        var above: [CGRect] = [], result: [Int: [CGRect]] = [:]
+        for w in windows where !w.minimized {
+            result[w.id] = above.filter { $0.intersects(w.rect) }
+            above.append(w.rect)
+        }
+        return result
+    }
+
     /// Место на экране Mac (начало снизу) для прямоугольника Windows; k — пикселей Windows в одной точке.
     public static func place(_ r: CGRect, on screen: CGRect, k: CGFloat) -> CGRect {
         CGRect(x: screen.minX + r.minX / k, y: screen.maxY - r.maxY / k, width: r.width / k, height: r.height / k)

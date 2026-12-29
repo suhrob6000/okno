@@ -10,9 +10,18 @@ enum Host {
         return sysctlbyname("hw.perflevel0.physicalcpu", &value, &size, nil, 0) == 0 ? Int(value) : totalCores / 2
     }()
 
+    static let resources = HostResources(totalCores: totalCores, performanceCores: performanceCores, memoryGB: memoryGB)
+    /// Профили прежних версий значили другое. Ядра и память машины не меняем, а название показываем честное.
+    static func honest(_ vm: VMConfig) -> VMConfig {
+        guard vm.profile != .auto, let r = vm.profile.resources(resources), r != (vm.cpus, vm.memoryGB) else { return vm }
+        var new = vm
+        new.profile = .custom
+        return new
+    }
+
     static func apply(_ profile: Profile, to vm: inout VMConfig) {
         vm.profile = profile
-        if let r = profile.resources(performanceCores: performanceCores, totalCores: totalCores, hostMemoryGB: memoryGB) {
+        if let r = profile.resources(resources) {
             vm.cpus = r.cpus
             vm.memoryGB = r.memoryGB
         }
@@ -22,10 +31,12 @@ enum Host {
 extension Profile {
     var title: String {
         switch self {
-        case .eco: "Экономия"
-        case .balanced: "Баланс"
-        case .performance: "Максимум"
-        case .custom: "Своё"
+        case .eco: String(localized: "Экономичный")
+        case .balanced: String(localized: "Офисный")
+        case .performance: String(localized: "Производительный")
+        case .maximum: String(localized: "Максимальный")
+        case .auto: String(localized: "Автоматический")
+        case .custom: String(localized: "Своё")
         }
     }
 }
@@ -33,10 +44,10 @@ extension Profile {
 extension ViewMode {
     var title: String {
         switch self {
-        case .window: "Окно"
-        case .fullscreen: "Полный экран"
+        case .window: String(localized: "Окно")
+        case .fullscreen: String(localized: "Полный экран")
         case .coherence: "Coherence"
-        case .picture: "Картинка в картинке"
+        case .picture: String(localized: "Картинка в картинке")
         }
     }
     var icon: String {
@@ -52,9 +63,9 @@ extension ViewMode {
 extension CloseAction {
     var title: String {
         switch self {
-        case .keep: "Оставить работать"
-        case .pause: "Поставить на паузу"
-        case .shutdown: "Завершить работу Windows"
+        case .keep: String(localized: "Оставить работать")
+        case .pause: String(localized: "Поставить на паузу")
+        case .shutdown: String(localized: "Завершить работу Windows")
         }
     }
 }

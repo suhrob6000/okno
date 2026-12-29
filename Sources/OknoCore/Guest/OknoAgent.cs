@@ -20,7 +20,18 @@ using Windows.UI.Notifications;
 using Windows.UI.Notifications.Management;
 #endif
 
+#if RU
 [assembly: System.Reflection.AssemblyTitle("Открыть на Mac (Okno)")]
+#else
+[assembly: System.Reflection.AssemblyTitle("Open on Mac (Okno)")]
+#endif
+
+/// Тексты для человека: по-русски в русской Windows, иначе по-английски.
+static class Lang
+{
+    static readonly bool Russian = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
+    public static string T(string ru, string en) { return Russian ? ru : en; }
+}
 
 static class Native
 {
@@ -69,6 +80,15 @@ static class Native
     [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] public static extern bool CloseClipboard();
+    [DllImport("user32.dll")] public static extern bool IsClipboardFormatAvailable(uint format);
+    [DllImport("user32.dll")] public static extern IntPtr GetClipboardData(uint format);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterClipboardFormat(string name);
+    [DllImport("kernel32.dll")] public static extern IntPtr GlobalLock(IntPtr memory);
+    [DllImport("kernel32.dll")] public static extern bool GlobalUnlock(IntPtr memory);
+    [DllImport("kernel32.dll")] public static extern UIntPtr GlobalSize(IntPtr memory);
+    [DllImport("shell32.dll")] public static extern void SHChangeNotify(int what, int flags, IntPtr a, IntPtr b);
     [StructLayout(LayoutKind.Sequential)] public struct SystemTime { public short Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds; }
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetSystemTime(ref SystemTime time);
     [DllImport("powrprof.dll")] public static extern int CallNtPowerInformation(int level, IntPtr input, int inputSize, out int output, int outputSize);
@@ -204,6 +224,13 @@ class Updater : ServiceBase
                     if (!File.Exists(Path.Combine(source, "version.txt"))) continue;
                     // Чужому диску не доверяем: ключ должен совпасть с ключом этой машины.
                     if (Token(source) != Token(home)) continue;
+                    // Порт Okno мог смениться и без новой версии агента.
+                    string settings = File.ReadAllText(Path.Combine(source, "config.json")), mine = Path.Combine(home, "config.json");
+                    if (File.ReadAllText(mine) != settings)
+                    {
+                        File.SetAttributes(mine, FileAttributes.Normal);   // копия с компакт-диска остаётся «только для чтения»
+                        File.WriteAllText(mine, settings);
+                    }
                     string installed = Path.Combine(home, "version.txt");
                     if (File.Exists(installed) && File.ReadAllText(installed) == File.ReadAllText(Path.Combine(source, "version.txt"))) return;
                     var info = new ProcessStartInfo("powershell.exe",
@@ -293,7 +320,7 @@ class Backdrop : Form
     }
 }
 
-class Agent : ApplicationContext
+partial class Agent : ApplicationContext
 {
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     readonly Dictionary<string, object> config;
@@ -393,7 +420,8 @@ class Agent : ApplicationContext
                     stream = client.GetStream();
                     Send(new Dictionary<string, object> {
                         { "t", "hello" }, { "token", config["token"] },
-                        { "gpu", File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gpu.ok")) } });
+                        { "gpu", File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gpu.ok")) },
+                        { "version", InstalledVersion() }, { "system", SystemBuild() } });
                     SendApps();
                     string line;
                     while ((line = reader.ReadLine()) != null)
@@ -437,7 +465,7 @@ class Agent : ApplicationContext
             case "coherence":
                 coherence = (bool)m["on"];
                 showTaskbar = (bool)m["taskbar"];
-                lastWindows = "";
+                lastWindows = lastPrograms = "";
                 insets = new int[4];
                 if (m.ContainsKey("insets"))
                 {
@@ -451,14 +479,18 @@ class Agent : ApplicationContext
             case "minimize": Native.ShowWindowAsync(new IntPtr(Convert.ToInt64(m["id"])), 6); break;
             case "close": Native.PostMessage(new IntPtr(Convert.ToInt64(m["id"])), 0x10, IntPtr.Zero, IntPtr.Zero); break;
             case "clipboard": clipboardOn = (bool)m["on"]; break;
+            case "docback": new Thread(delegate() { ReturnDocument(m); }) { IsBackground = true }.Start(); break;
+            case "handlers": RegisterHandlers(m); break;
             case "cursor": ShareCursors((bool)m["on"]); break;
             case "trim":
                 // Возвращает свободное место диска Windows на Mac.
                 Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -Command \"Optimize-Volume -DriveLetter C -ReTrim\"") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
                 break;
             case "clip":
-                SetClipboard(m);
-                clipboardSequence = Native.GetClipboardSequenceNumber();
+                clipFromMac = m;
+                clipFails = 0;
+                clipFromMacAfter = Native.GetClipboardSequenceNumber();
+                TakeClipboard();
                 break;
             case "resize":
                 wantedWidth = Convert.ToInt32(m["w"]);
@@ -477,6 +509,8 @@ class Agent : ApplicationContext
                 foreach (object path in (System.Collections.IEnumerable)m["paths"]) Open((string)path);
                 break;
             case "notify": notify = (bool)m["on"]; break;
+            case "restart": Restart(m.ContainsKey("update") && (bool)m["update"]); break;
+            case "report": Report(); break;
             case "bigicon": SendBigIcon((string)m["path"]); break;
             case "dragout": catcher.Offer(); break;
             case "dragfetch": CopyToMac(dragged, "drag"); break;
@@ -485,6 +519,7 @@ class Agent : ApplicationContext
                 share = m;
                 new Thread(delegate() { ConnectShares(m); }) { IsBackground = true }.Start();
                 break;
+            default: SeamlessMessage(m); break;
         }
     }
 
@@ -578,6 +613,36 @@ class Agent : ApplicationContext
     }
 
     long lastIdle, lastBusy;
+    // Версия с диска Okno, из которой поставлен этот агент.
+    static string InstalledVersion()
+    {
+        string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "version.txt");
+        return File.Exists(file) ? File.ReadAllText(file).Trim() : "";
+    }
+
+    static string SystemBuild()
+    {
+        using (var key = Registry.LocalMachine.OpenSubKey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"))
+            return key == null ? "" : key.GetValue("EditionID") + " " + key.GetValue("DisplayVersion") + " " + key.GetValue("CurrentBuild") + "." + key.GetValue("UBR");
+    }
+
+    // Новый экземпляр сам дождётся завершения этого. Служба обновления требует прав: их спросит Windows.
+    void Restart(bool update)
+    {
+        if (update) Process.Start(new ProcessStartInfo("sc.exe", "start OknoUpdate") { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
+        else { Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = false }); Application.Exit(); }
+    }
+
+    // Состояние драйверов и служб для отчёта: только наши и виртуальные устройства, без имён и путей.
+    void Report()
+    {
+        var lines = new List<string>();
+        foreach (string name in new[] { "NetKvm", "VioGpu3D", "VioGpuDod", "BALLOON", "VirtioSerial", "OknoUpdate", "OknoTime", "Spooler" })
+            try { using (var service = new ServiceController(name)) lines.Add(name + ": " + service.Status); }
+            catch (InvalidOperationException) { lines.Add(name + ": -"); }
+        Send(new Dictionary<string, object> { { "t", "report" }, { "lines", lines } });
+    }
+
     string gpuName;
     void SendStats()
     {
@@ -627,7 +692,7 @@ class Agent : ApplicationContext
             if (ours) Process.Start(new ProcessStartInfo("rundll32.exe", "shell32.dll,OpenAs_RunDLL " + path) { UseShellExecute = false });
             else Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
         }
-        catch (Exception e) { Send(new Dictionary<string, object> { { "t", "note" }, { "text", "Windows не открыла «" + Path.GetFileName(path) + "»: " + e.Message } }); }
+        catch (Exception e) { Send(new Dictionary<string, object> { { "t", "note" }, { "text", Lang.T("Windows не открыла «", "Windows couldn’t open “") + Path.GetFileName(path) + Lang.T("»: ", "”: ") + e.Message } }); }
     }
 
     // Принтер «Принтер Mac» присылает сюда готовый PDF, одно подключение — один документ.
@@ -650,13 +715,13 @@ class Agent : ApplicationContext
                 if (new FileInfo(file).Length == 0) continue;   // Windows проверяет связь
                 for (int i = 0; i < 60 && exchange == null; i++) Thread.Sleep(1000);
                 string root = exchange;
-                if (root == null) throw new IOException("папки Mac не подключены");
+                if (root == null) throw new IOException(Lang.T("папки Mac не подключены", "the Mac folders aren’t connected"));
                 string id = Guid.NewGuid().ToString("N");
                 Directory.CreateDirectory(Path.Combine(root, id));
-                File.Copy(file, Path.Combine(root, id, "Печать из Windows.pdf"));
+                File.Copy(file, Path.Combine(root, id, Lang.T("Печать из Windows.pdf", "Printed from Windows.pdf")));
                 Send(new Dictionary<string, object> { { "t", "files" }, { "id", id }, { "action", "print" } });
             }
-            catch (Exception e) { Send(new Dictionary<string, object> { { "t", "note" }, { "text", "Документ не напечатан: " + e.Message } }); }
+            catch (Exception e) { Send(new Dictionary<string, object> { { "t", "note" }, { "text", Lang.T("Документ не напечатан: ", "The document wasn’t printed: ") + e.Message } }); }
             finally { try { File.Delete(file); } catch (IOException) { } }
         }
     }
@@ -963,6 +1028,7 @@ class Agent : ApplicationContext
         if (stream == null) return;
         ticks++;
         if (cursors != null) SendCursor();
+        if (!layoutSettled || ticks % 4 == 0) SyncLayout();
         if (ticks % 66 == 1) SendStats();
         if (ticks % 10 == 0) OpenRequested();
         if (ticks % 15 == 0 && resizeTries > 0) Resize();
@@ -972,54 +1038,7 @@ class Agent : ApplicationContext
         if (coherence && !showTaskbar && ticks % 30 == 0) ReserveInsets();
         if (coherence && ticks % 30 == 0) backdrop.Cover();   // после смены разрешения и «Показать рабочий стол»
         if (coherence) SendWindows();
-        uint sequence = Native.GetClipboardSequenceNumber();
-        if (sequence == clipboardSequence) return;
-        clipboardSequence = sequence;
-        if (!clipboardOn) return;
-        try
-        {
-            var data = Clipboard.GetDataObject();
-            // Так менеджеры паролей помечают секреты.
-            if (data == null || data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing")) return;
-            if (Clipboard.ContainsFileDropList())
-            {
-                var paths = new List<string>();
-                foreach (string path in Clipboard.GetFileDropList()) paths.Add(path);
-                CopyToMac(paths, "clip");
-            }
-            else if (Clipboard.ContainsText())
-            {
-                string text = Clipboard.GetText();
-                if (text.Length <= 4000000) Send(new Dictionary<string, object> { { "t", "clip" }, { "text", text } });
-            }
-            else if (Clipboard.ContainsImage())
-            {
-                using (var image = Clipboard.GetImage())
-                using (var memory = new MemoryStream())
-                {
-                    if (image == null) return;
-                    image.Save(memory, ImageFormat.Png);
-                    if (memory.Length <= 20 << 20) Send(new Dictionary<string, object> { { "t", "clip" }, { "png", Convert.ToBase64String(memory.ToArray()) } });
-                }
-            }
-        }
-        catch (ExternalException) { }
-    }
-
-    void SetClipboard(Dictionary<string, object> m)
-    {
-        if (m.ContainsKey("text")) { string text = (string)m["text"]; if (text.Length > 0) Clipboard.SetText(text); }
-        else if (m.ContainsKey("png"))
-        {
-            using (var memory = new MemoryStream(Convert.FromBase64String((string)m["png"])))
-            using (var image = System.Drawing.Image.FromStream(memory)) Clipboard.SetImage(image);
-        }
-        else if (m.ContainsKey("files"))
-        {
-            var list = new StringCollection();
-            foreach (object path in (System.Collections.IEnumerable)m["files"]) list.Add((string)path);
-            if (list.Count > 0) Clipboard.SetFileDropList(list);
-        }
+        WatchClipboard();
     }
 
     // Копирует файлы в папку обмена на Mac и сообщает Okno: clip — в буфер, open — открыть.
@@ -1028,7 +1047,7 @@ class Agent : ApplicationContext
         string root = exchange;
         if (root == null)
         {
-            if (action != "clip") Send(new Dictionary<string, object> { { "t", "note" }, { "text", "Документ не открыт: папки Mac ещё не подключены." } });
+            if (action != "clip") Send(new Dictionary<string, object> { { "t", "note" }, { "text", Lang.T("Документ не открыт: папки Mac ещё не подключены.", "The document wasn’t opened: the Mac folders aren’t connected yet.") } });
             return;
         }
         uint sequence = clipboardSequence;
@@ -1040,19 +1059,21 @@ class Agent : ApplicationContext
                 foreach (string path in paths) total += Size(path, CopyLimit - total);
                 if (total > CopyLimit)
                 {
-                    if (action != "clip") Send(new Dictionary<string, object> { { "t", "note" }, { "text", "Файлы больше 500 МБ не переданы на Mac. Скопируйте их через диск Z:." } });
+                    if (action != "clip") Send(new Dictionary<string, object> { { "t", "note" }, { "text", Lang.T("Файлы больше 500 МБ не переданы на Mac. Скопируйте их через диск Z:.", "Files over 500 MB weren’t sent to the Mac. Copy them using drive Z:.") } });
                     return;
                 }
                 string id = Guid.NewGuid().ToString("N");
                 string target = Path.Combine(root, id);
                 Directory.CreateDirectory(target);
-                foreach (string path in paths) Copy(path, Path.Combine(target, Path.GetFileName(path.TrimEnd('\\'))));
+                bool back = action == "open" && paths.Count == 1 && !paths[0].StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase);
+                if (back) Remember(id, paths[0], CopyHashed(paths[0], Path.Combine(target, Path.GetFileName(paths[0]))));
+                else foreach (string path in paths) Copy(path, Path.Combine(target, Path.GetFileName(path.TrimEnd('\\'))));
                 if (action == "clip" && sequence != Native.GetClipboardSequenceNumber()) return;
-                Send(new Dictionary<string, object> { { "t", "files" }, { "id", id }, { "action", action } });
+                Send(new Dictionary<string, object> { { "t", "files" }, { "id", id }, { "action", action }, { "back", back } });
             }
             catch (Exception e)
             {
-                if (action != "clip") Send(new Dictionary<string, object> { { "t", "note" }, { "text", "Документ не передан на Mac: " + e.Message } });
+                if (action != "clip") Send(new Dictionary<string, object> { { "t", "note" }, { "text", Lang.T("Документ не передан на Mac: ", "The document wasn’t sent to the Mac: ") + e.Message } });
             }
         }) { IsBackground = true }.Start();
     }
@@ -1083,7 +1104,9 @@ class Agent : ApplicationContext
         {
             string path = File.ReadAllText(request);
             File.Delete(request);
-            if (File.Exists(path)) CopyToMac(new List<string> { path }, "open");
+            if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                Send(new Dictionary<string, object> { { "t", "link" }, { "url", path } });
+            else if (File.Exists(path)) CopyToMac(new List<string> { path }, "open");
         }
     }
 
@@ -1104,14 +1127,10 @@ class Agent : ApplicationContext
                     key.DeleteValue("DelegateExecute", false);
                 }
             }
-            using (var key = classes.CreateSubKey("Okno.MacFile")) key.SetValue("", "Документ (откроется на Mac)");
+            using (var key = classes.CreateSubKey("Okno.MacFile")) key.SetValue("", Lang.T("Документ (откроется на Mac)", "Document (opens on Mac)"));
             using (var key = classes.CreateSubKey("Okno.MacFile\\shell\\open\\command")) key.SetValue("", command);
-            foreach (string extension in "xlsx xls xlsm csv ods docx doc odt pptx ppt odp pages numbers key".Split(' '))
-            {
-                using (var merged = Registry.ClassesRoot.OpenSubKey("." + extension))
-                    if (merged != null && !string.IsNullOrEmpty(Convert.ToString(merged.GetValue("")))) continue;
-                using (var key = classes.CreateSubKey("." + extension)) key.SetValue("", "Okno.MacFile");
-            }
+            using (var key = classes.CreateSubKey(MacLink)) { key.SetValue("", Lang.T("Ссылка (откроется на Mac)", "Link (opens on Mac)")); key.SetValue("URL Protocol", ""); }
+            using (var key = classes.CreateSubKey(MacLink + "\\shell\\open\\command")) key.SetValue("", command);
         }
     }
 
@@ -1199,14 +1218,14 @@ class Agent : ApplicationContext
         {
             Native.GetWindowRect(start, out r);
             if (measured != start) { measured = start; var target = start; new Thread(delegate() { Measure(target); }) { IsBackground = true }.Start(); }
-            if (panel.R > panel.L && panelWidth == Native.GetSystemMetrics(0)) AddPanel(list, start, panel, "Пуск");
+            if (panel.R > panel.L && panelWidth == Native.GetSystemMetrics(0)) AddPanel(list, start, panel, Lang.T("Пуск", "Start"));
             // Клавиатуру в открытом «Пуске» держит окно поиска под ним.
             if (front == search) front = start;
         }
         else if (search != IntPtr.Zero)
         {
             Native.GetWindowRect(search, out r);
-            if (Trim(search, ref r)) AddPanel(list, search, r, "Поиск");
+            if (Trim(search, ref r)) AddPanel(list, search, r, Lang.T("Поиск", "Search"));
         }
     }
     static void AddPanel(List<object[]> list, IntPtr window, Native.Rect r, string title)
@@ -1371,6 +1390,7 @@ class Agent : ApplicationContext
             { "t", "windows" }, { "w", Native.GetSystemMetrics(0) }, { "h", Native.GetSystemMetrics(1) },
             { "front", front.ToInt64() }, { "list", list } };
         string text = json.Serialize(message);
+        SendPrograms(list);
         if (text == lastWindows) return;
         lastWindows = text;
         Send(message);
@@ -1412,5 +1432,363 @@ class Agent : ApplicationContext
         }
         catch (Exception e) { Debug.WriteLine(e); }
         finally { Native.DestroyIcon(info.Icon); }
+    }
+}
+
+// Буфер обмена: программы держат его открытым доли секунды, поэтому и чтение, и запись повторяются.
+partial class Agent
+{
+    const int ClipboardTries = 15, RichLimit = 4 << 20;
+    readonly uint htmlFormat = Native.RegisterClipboardFormat("HTML Format"), rtfFormat = Native.RegisterClipboardFormat("Rich Text Format");
+    Dictionary<string, object> clipFromMac;   // ещё не записано в буфер Windows
+    uint clipFromMacAfter, clipTried;
+    int clipFails, clipNext;
+    string lastClip;
+    DateTime lastClipTime;
+
+    void ClipState(bool ok) { Send(new Dictionary<string, object> { { "t", "clipstate" }, { "ok", ok } }); }
+
+    void WatchClipboard()
+    {
+        if (clipFromMac != null)
+        {
+            if (ticks % 5 == 0) TakeClipboard();
+            return;
+        }
+        uint sequence = Native.GetClipboardSequenceNumber();
+        if (sequence == clipboardSequence) return;
+        if (!clipboardOn) { clipboardSequence = sequence; return; }
+        if (sequence != clipTried) { clipTried = sequence; clipFails = 0; clipNext = 0; }
+        if (ticks < clipNext) return;
+        bool read = false;
+        try { read = ReadClipboard(sequence); } catch (ExternalException) { }
+        if (read) { clipboardSequence = sequence; if (clipFails > 0) ClipState(true); }
+        else if (++clipFails >= ClipboardTries) { clipboardSequence = sequence; ClipState(false); }
+        else clipNext = ticks + 5;
+    }
+
+    // false — буфер занят другой программой, надо повторить.
+    bool ReadClipboard(uint sequence)
+    {
+        var data = Clipboard.GetDataObject();
+        if (data == null) return false;
+        // Так менеджеры паролей помечают секреты.
+        if (data.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing")) return true;
+        if (data.GetDataPresent(DataFormats.FileDrop))
+        {
+            var paths = data.GetData(DataFormats.FileDrop) as string[];
+            if (paths == null) return false;
+            clipboardSequence = sequence;
+            CopyToMac(new List<string>(paths), "clip");
+        }
+        else if (data.GetDataPresent(DataFormats.UnicodeText))
+        {
+            string text = data.GetData(DataFormats.UnicodeText) as string;
+            if (text == null) return false;
+            if (text.Length > 4000000) return true;
+            var message = new Dictionary<string, object> { { "t", "clip" }, { "text", text } };
+            string html = RawClipboard(htmlFormat), rtf = RawClipboard(rtfFormat);
+            if (html != null) message["html"] = html;
+            if (rtf != null) message["rtf"] = rtf;
+            // Программа может отдавать форматы по одному, и номер буфера меняется от самого чтения.
+            string mark = text + "\0" + html + "\0" + rtf;
+            if (mark == lastClip && DateTime.UtcNow - lastClipTime < TimeSpan.FromSeconds(1)) return true;
+            lastClip = mark.Length < 1 << 20 ? mark : null;
+            lastClipTime = DateTime.UtcNow;
+            Send(message);
+        }
+        else if (data.GetDataPresent(DataFormats.Bitmap))
+        {
+            using (var image = data.GetData(DataFormats.Bitmap) as System.Drawing.Image)
+            using (var memory = new MemoryStream())
+            {
+                if (image == null) return false;
+                image.Save(memory, ImageFormat.Png);
+                if (memory.Length <= 20 << 20) Send(new Dictionary<string, object> { { "t", "clip" }, { "png", Convert.ToBase64String(memory.ToArray()) } });
+            }
+        }
+        return true;
+    }
+
+    // Байты как есть: смещения в «HTML Format» считаются в байтах.
+    string RawClipboard(uint format)
+    {
+        if (!Native.IsClipboardFormatAvailable(format)) return null;
+        if (!Native.OpenClipboard(ui.Handle)) throw new ExternalException();
+        try
+        {
+            IntPtr memory = Native.GetClipboardData(format);
+            if (memory == IntPtr.Zero) return null;
+            long size = (long)Native.GlobalSize(memory);
+            if (size == 0 || size > RichLimit) return null;
+            IntPtr pointer = Native.GlobalLock(memory);
+            if (pointer == IntPtr.Zero) return null;
+            try { var bytes = new byte[size]; Marshal.Copy(pointer, bytes, 0, bytes.Length); return Convert.ToBase64String(bytes); }
+            finally { Native.GlobalUnlock(memory); }
+        }
+        finally { Native.CloseClipboard(); }
+    }
+
+    void TakeClipboard()
+    {
+        // Пока буфер был занят, в Windows скопировали что-то новое: оно важнее.
+        if (Native.GetClipboardSequenceNumber() != clipFromMacAfter) { clipFromMac = null; return; }
+        try
+        {
+            SetClipboard(clipFromMac);
+            clipFromMac = null;
+            clipboardSequence = Native.GetClipboardSequenceNumber();
+            ClipState(true);
+        }
+        catch (ExternalException)
+        {
+            clipFromMacAfter = Native.GetClipboardSequenceNumber();
+            if (++clipFails < ClipboardTries) return;
+            clipFromMac = null;
+            clipboardSequence = clipFromMacAfter;
+            ClipState(false);
+        }
+        catch (Exception) { clipFromMac = null; throw; }   // испорченные данные повторять незачем
+    }
+
+    void SetClipboard(Dictionary<string, object> m)
+    {
+        if (m.ContainsKey("text"))
+        {
+            string text = (string)m["text"];
+            if (text.Length == 0) return;
+            var data = new DataObject();
+            data.SetData(DataFormats.UnicodeText, text);
+            if (m.ContainsKey("html")) data.SetData(DataFormats.Html, new MemoryStream(Convert.FromBase64String((string)m["html"])));
+            if (m.ContainsKey("rtf")) data.SetData(DataFormats.Rtf, new MemoryStream(Convert.FromBase64String((string)m["rtf"])));
+            Clipboard.SetDataObject(data, true, 2, 50);
+        }
+        else if (m.ContainsKey("png"))
+        {
+            using (var memory = new MemoryStream(Convert.FromBase64String((string)m["png"])))
+            using (var image = System.Drawing.Image.FromStream(memory)) Clipboard.SetImage(image);
+        }
+        else if (m.ContainsKey("files"))
+        {
+            var list = new StringCollection();
+            foreach (object path in (System.Collections.IEnumerable)m["files"]) list.Add((string)path);
+            if (list.Count > 0) Clipboard.SetFileDropList(list);
+        }
+    }
+}
+
+// Документы, открытые на Mac: сохранённое там возвращается в исходный файл.
+partial class Agent
+{
+    public class Opened { public string Id, Path, Hash; }
+    static readonly string OpenedList = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Okno", "opened.json");
+    readonly object openedLock = new object();
+    List<Opened> opened;
+
+    // Список переживает перезагрузку Windows: документ на Mac может быть ещё открыт. Вызывать под openedLock.
+    List<Opened> OpenedDocuments()
+    {
+        if (opened != null) return opened;
+        try { opened = json.Deserialize<List<Opened>>(File.ReadAllText(OpenedList)); } catch (Exception) { }
+        return opened ?? (opened = new List<Opened>());
+    }
+    void SaveOpened()
+    {
+        try { Directory.CreateDirectory(Path.GetDirectoryName(OpenedList)); File.WriteAllText(OpenedList, json.Serialize(opened)); } catch (IOException) { }
+    }
+    void Remember(string id, string path, string hash)
+    {
+        lock (openedLock)
+        {
+            var list = OpenedDocuments();
+            if (list.Count >= 200) list.RemoveAt(0);
+            list.Add(new Opened { Id = id, Path = path, Hash = hash });
+            SaveOpened();
+        }
+    }
+
+    static string Hex(byte[] bytes) { return BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant(); }
+    static FileStream Read(string path) { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+    static string Hash(string path) { using (var file = Read(path)) using (var sha = System.Security.Cryptography.SHA256.Create()) return Hex(sha.ComputeHash(file)); }
+    // Копия и отпечаток ровно тех байтов, что скопированы.
+    static string CopyHashed(string from, string to)
+    {
+        using (var input = Read(from))
+        using (var output = new FileStream(to, FileMode.CreateNew))
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        {
+            var buffer = new byte[1 << 20];
+            int n;
+            while ((n = input.Read(buffer, 0, buffer.Length)) > 0) { output.Write(buffer, 0, n); sha.TransformBlock(buffer, 0, n, null, 0); }
+            sha.TransformFinalBlock(buffer, 0, 0);
+            output.Flush(true);
+            return Hex(sha.Hash);
+        }
+    }
+
+    // Путь берётся только из своего списка: Mac присылает номер документа и папку обмена.
+    void ReturnDocument(Dictionary<string, object> m)
+    {
+        string id = (string)m["id"], drop = (string)m["drop"], sum = (string)m["sum"], root = exchange;
+        string state = "saved", reason = "", text = "";
+        lock (openedLock)
+        {
+            try
+            {
+                var document = OpenedDocuments().Find(delegate(Opened o) { return o.Id == id; });
+                if (document == null) throw new IOException(Lang.T("Windows не помнит этот документ", "Windows doesn’t remember this document"));
+                Guid checkedDrop;
+                if (root == null || !Guid.TryParseExact(drop, "N", out checkedDrop)) throw new IOException(Lang.T("папки Mac не подключены", "the Mac folders aren’t connected"));
+                string data = Path.Combine(root, drop, "data");
+                if (new FileInfo(data).Length > CopyLimit) throw new IOException(Lang.T("файл больше 500 МБ", "the file is over 500 MB"));
+                reason = Replace(document.Path, document.Hash, data, sum);
+                if (reason != "")
+                {
+                    // Дальнейшие сохранения идут в эту же копию.
+                    document.Path = text = SaveBeside(document.Path, data, sum, reason);
+                    state = "copy";
+                }
+                document.Hash = sum;
+                SaveOpened();
+            }
+            catch (Exception e) { state = "error"; text = e.Message; }
+        }
+        Send(new Dictionary<string, object> { { "t", "docsaved" }, { "id", id }, { "drop", drop }, { "state", state }, { "reason", reason }, { "text", text } });
+    }
+
+    // Пустая строка — заменён. Иначе исходный файл не тронут, а строка говорит почему.
+    static string Replace(string path, string hash, string data, string sum)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            if (!File.Exists(path)) return "missing";
+            string mark = Path.Combine(Path.GetDirectoryName(path), "~okno-" + Guid.NewGuid().ToString("N")), temp = mark + ".tmp", old = mark + ".old";
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReadOnly) != 0) return "readonly";
+                string now = Hash(path);
+                if (now == sum) return "";
+                if (now != hash) return "changed";
+                if (CopyHashed(data, temp) != sum) throw new InvalidDataException(Lang.T("файл передан с ошибкой", "the file was damaged in transfer"));
+                File.Replace(temp, path, old, true);
+                // Кто-то успел записать между проверкой и заменой: возвращаем его версию.
+                if (Hash(old) != hash) { File.Replace(old, path, null, true); return "changed"; }
+                File.Delete(old);
+                return "";
+            }
+            catch (UnauthorizedAccessException) { return "readonly"; }
+            catch (IOException) { if (attempt >= 10) return "busy"; }
+            finally
+            {
+                // Замена могла оборваться на полпути: исходный файл тогда лежит под вторым именем.
+                try { if (File.Exists(old) && !File.Exists(path)) File.Move(old, path); } catch (IOException) { }
+                try { if (File.Exists(temp)) File.Delete(temp); } catch (Exception) { }
+            }
+            Thread.Sleep(300);
+        }
+    }
+
+    // «Отчёт (с Mac).xlsx» рядом с исходным. Из временных папок — в «Документы»: там его не найти.
+    static string SaveBeside(string path, string data, string sum, string reason)
+    {
+        string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), beside = Path.GetDirectoryName(path);
+        var folders = new List<string>();
+        if (reason != "missing" && !(beside + "\\").StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase)) folders.Add(beside);
+        folders.Add(documents);
+        for (int i = 0; ; i++)
+        {
+            try
+            {
+                Directory.CreateDirectory(folders[i]);
+                string name = Path.Combine(folders[i], Path.GetFileNameWithoutExtension(path) + Lang.T(" (с Mac", " (from Mac"));
+                for (int n = 1; ; n++)
+                {
+                    string target = name + (n == 1 ? "" : " " + n) + ")" + Path.GetExtension(path);
+                    if (File.Exists(target)) continue;
+                    if (CopyHashed(data, target) == sum) return target;
+                    File.Delete(target);
+                    throw new IOException(Lang.T("файл передан с ошибкой", "the file was damaged in transfer"));
+                }
+            }
+            catch (Exception) { if (i + 1 >= folders.Count) throw; }
+        }
+    }
+}
+
+// Чем открывать документы и ссылки: выбирают в настройках Okno.
+partial class Agent
+{
+    const string MacFile = "Okno.MacFile", MacLink = "Okno.MacLink", Previous = "Okno.Previous";
+
+    static List<string> Types(Dictionary<string, object> m, string name)
+    {
+        var list = new List<string>();
+        if (m.ContainsKey(name)) foreach (object type in (System.Collections.IEnumerable)m[name]) list.Add((string)type);
+        return list;
+    }
+    static bool IsLink(string type) { return type == "http" || type == "https"; }
+
+    void RegisterHandlers(Dictionary<string, object> m)
+    {
+        var mac = Types(m, "mac");
+        var refused = new List<string>();
+        using (var classes = Registry.CurrentUser.CreateSubKey("Software\\Classes"))
+        {
+            foreach (string type in Types(m, "windows")) if (!IsLink(type)) Release(classes, "." + type);
+            foreach (string type in Types(m, "auto"))
+            {
+                if (IsLink(type)) continue;
+                Release(classes, "." + type);
+                using (var merged = Registry.ClassesRoot.OpenSubKey("." + type))
+                    if (merged != null && !string.IsNullOrEmpty(Convert.ToString(merged.GetValue("")))) continue;
+                using (var key = classes.CreateSubKey("." + type)) key.SetValue("", MacFile);
+            }
+            foreach (string type in mac)
+            {
+                if (IsLink(type)) continue;
+                using (var key = classes.CreateSubKey("." + type))
+                {
+                    string now = Convert.ToString(key.GetValue(""));
+                    if (now == MacFile) continue;
+                    if (now != "") key.SetValue(Previous, now);
+                    key.SetValue("", MacFile);
+                }
+            }
+        }
+        // Если человек уже выбирал программу сам, сменить её Windows разрешает только ему — в «Приложениях по умолчанию».
+        Registry.CurrentUser.DeleteSubKeyTree("Software\\Okno\\Capabilities", false);
+        using (var about = Registry.CurrentUser.CreateSubKey("Software\\Okno\\Capabilities"))
+        {
+            about.SetValue("ApplicationName", Lang.T("Открыть на Mac (Okno)", "Open on Mac (Okno)"));
+            about.SetValue("ApplicationDescription", Lang.T("Открывает документы и ссылки программами Mac", "Opens documents and links with Mac apps"));
+            using (var files = about.CreateSubKey("FileAssociations")) foreach (string type in mac) if (!IsLink(type)) files.SetValue("." + type, MacFile);
+            using (var links = about.CreateSubKey("URLAssociations")) foreach (string type in mac) if (IsLink(type)) links.SetValue(type, MacLink);
+        }
+        using (var key = Registry.CurrentUser.CreateSubKey("Software\\RegisteredApplications"))
+            if (mac.Count > 0) key.SetValue("Okno", "Software\\Okno\\Capabilities"); else key.DeleteValue("Okno", false);
+        Native.SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+        foreach (string type in mac) if (!Ours(type)) refused.Add(type);
+        foreach (string type in Types(m, "windows")) if (Ours(type)) refused.Add(type);
+        Send(new Dictionary<string, object> { { "t", "handlers" }, { "ask", refused } });
+    }
+
+    bool Ours(string type)
+    {
+        var program = new StringBuilder(1024);
+        int length = program.Capacity;
+        return Native.AssocQueryString(0, 2, IsLink(type) ? type : "." + type, null, program, ref length) == 0
+            && string.Equals(program.ToString(), self, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static void Release(RegistryKey classes, string extension)
+    {
+        using (var key = classes.OpenSubKey(extension, true))
+        {
+            if (key == null || Convert.ToString(key.GetValue("")) != MacFile) return;
+            string before = Convert.ToString(key.GetValue(Previous));
+            if (before != "") key.SetValue("", before); else key.DeleteValue("", false);
+            key.DeleteValue(Previous, false);
+        }
     }
 }

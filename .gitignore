@@ -3,6 +3,7 @@
 .cache/
 dist/
 Engine/3d*/
+Engine/tools*/
 Engine/okno-net
 Engine/qemu-system-aarch64
 *.app/

@@ -10,10 +10,12 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
         /// Изменилась область. done вызывается, когда поверхность прочитана.
         public var draw: (_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ done: @escaping @Sendable () -> Void) -> Void
         public var cursor: (RFBClient.Cursor) -> Void
+        /// Связь с экраном прервалась не по нашей воле.
+        public var closed: () -> Void
         public init(surface: @escaping (IOSurfaceRef, Int, Int) -> Void,
                     draw: @escaping (Int, Int, Int, Int, @escaping @Sendable () -> Void) -> Void,
-                    cursor: @escaping (RFBClient.Cursor) -> Void) {
-            self.surface = surface; self.draw = draw; self.cursor = cursor
+                    cursor: @escaping (RFBClient.Cursor) -> Void, closed: @escaping () -> Void = {}) {
+            self.surface = surface; self.draw = draw; self.cursor = cursor; self.closed = closed
         }
     }
 
@@ -31,6 +33,7 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
         self.handler = handler
         main = try Channel(path, kind: .main, session: 0)
         channels[.main] = main
+        main.ended = { [weak self] in self?.lost() }
         main.run { [weak self] type, body in
             guard let self else { return }
             switch type {
@@ -40,7 +43,16 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
                 main.send(105, le16(2))                     // мышь в абсолютных координатах
                 main.send(106, le32(10))                    // AGENT_START: без него сервер отбрасывает размер окна
                 let session = body.u32(0)
+                if body.count >= 24 { setTokens(Int(body.u32(20)), add: false); if body.u32(16) != 0 { agentStarted() } }
                 for kind in [Kind.display, .inputs, .cursor] { try open(path, kind, session) }
+            case 107: main.send(106, le32(10)); agentStarted()   // AGENT_CONNECTED
+            case 115 where body.count >= 4:                 // AGENT_CONNECTED_TOKENS
+                setTokens(Int(body.u32(0)), add: false)
+                debugLog("spice agent, tokens \(body.u32(0))")
+                main.send(106, le32(10)); agentStarted()
+            case 108: agentStopped()
+            case 109: main.send(108, le32(1)); agentSaid(body)
+            case 110 where body.count >= 4: setTokens(Int(body.u32(0)), add: true)
             case 105 where body.count >= 4:                 // MOUSE_MODE: поддерживаемые, текущий
                 if body.u16(0) & 2 != 0, body.u16(2) != 2 { main.send(105, le16(2)) }
             default: break
@@ -52,6 +64,7 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
         let c = try Channel(path, kind: kind, session: session)
         let stop = lock.withLock { () -> Bool in channels[kind] = c; return closed }
         if stop { c.close(); return }
+        c.ended = { [weak self] in self?.lost() }
         switch kind {
         case .display:
             // Кэш картинок не нужен: в режиме GL по каналу идут только номера поверхностей.
@@ -115,6 +128,76 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
         handler.cursor(c)
     }
 
+    // MARK: Буфер обмена через spice-vdagent (в Linux)
+
+    /// Что скопировали в гостевой системе: текст или PNG.
+    public var copied: (@Sendable (_ text: String?, _ png: Data?) -> Void)? {
+        get { agentQueue.sync { onCopy } }
+        set { agentQueue.sync { onCopy = newValue; if talks || newValue == nil { return }; if wantsAgent { announce(request: true) } } }
+    }
+    private var onCopy: (@Sendable (String?, Data?) -> Void)?
+    private let agentQueue = DispatchQueue(label: "okno.spice.agent")
+    // Всё ниже — только на agentQueue.
+    private var incoming = Data(), queue = AgentQueue()
+    private var wantsAgent = false, talks = false
+    private var size: Data?   // последний размер окна: агент может появиться позже
+    private var own: (kind: UInt32, data: Data)?
+    private static let limit = 20 << 20
+
+    private func setTokens(_ n: Int, add: Bool) { agentQueue.sync { queue.tokens = add ? queue.tokens + n : n; flush() } }
+    private func agentStopped() { agentQueue.sync { talks = false; wantsAgent = false; incoming = Data(); queue.clear() } }
+    private func agentSaid(_ body: Data) { agentQueue.sync { receive(body) } }
+    private func agentStarted() { agentQueue.sync {
+        wantsAgent = true
+        incoming = Data()
+        if onCopy != nil { announce(request: true) }
+        if let size { queue.latest = Self.message(2, size); flush() }
+    } }
+    private func announce(request: Bool) {
+        // MONITORS_CONFIG, буфер по запросу, выбор буфера.
+        say(6, le32(request ? 1 : 0) + le32(1 << 1 | 1 << 5 | 1 << 6))
+    }
+    private func say(_ type: UInt32, _ data: Data) {
+        queue.add(Self.message(type, data))
+        flush()
+    }
+    private static func message(_ type: UInt32, _ data: Data) -> Data { le32(1) + le32(type) + le64(0) + le32(UInt32(data.count)) + data }
+    private func flush() { while let part = queue.next() { main.send(107, part) } }
+    /// Копируют на Mac: сообщаем о содержимом, сами данные гость запросит при вставке.
+    public func offer(text: String?, png: Data?) {
+        agentQueue.async { [self] in
+            guard talks, let new = text.map({ (UInt32(1), Data($0.utf8)) }) ?? png.map({ (UInt32(2), $0) }), new.1.count <= Self.limit else { return }
+            own = new
+            say(7, le32(0) + le32(new.0))
+        }
+    }
+    private func receive(_ part: Data) {
+        incoming.append(part)
+        while incoming.count >= 20 {
+            let size = Int(incoming.u32(16)), type = incoming.u32(4)
+            guard incoming.u32(0) == 1, size <= Self.limit + 8 else { incoming = Data(); return }
+            guard incoming.count >= 20 + size else { return }
+            let body = Data(incoming.dropFirst(20).prefix(size))
+            incoming = Data(incoming.dropFirst(20 + size))
+            switch type {
+            case 6 where size >= 4:   // ANNOUNCE_CAPABILITIES
+                if body.u32(0) != 0 { announce(request: false) }
+                talks = onCopy != nil
+            case 7 where size >= 8 && body[0] == 0:   // GRAB: в госте что-то скопировали
+                own = nil
+                let kinds = (1..<(size / 4)).map { body.u32($0 * 4) }
+                if let kind = [UInt32(1), 2].first(where: kinds.contains) { say(8, le32(0) + le32(kind)) }
+            case 8 where size >= 8 && body[0] == 0:   // REQUEST: в госте вставляют
+                let kind = body.u32(4), match = own?.kind == kind
+                say(4, le32(0) + le32(match ? kind : 0) + (match ? own!.data : Data()))
+            case 4 where size > 8 && body[0] == 0:   // CLIPBOARD
+                let data = Data(body.dropFirst(8))
+                if body.u32(4) == 1 { onCopy?(String(decoding: data, as: UTF8.self), nil) } else if body.u32(4) == 2 { onCopy?(nil, data) }
+            default: break
+            }
+        }
+    }
+
     private func channel(_ kind: Kind) -> Channel? { lock.withLock { channels[kind] } }
 
     // MARK: Ввод
@@ -139,7 +222,24 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
     public func requestSize(width: Int, height: Int) {
         // VDAgentMonitorsConfig: сервер передаёт её видеокарте, агент SPICE в Windows не нужен.
         let config = [1, 0, height, width, 32, 0, 0].reduce(Data()) { $0 + le32(UInt32($1)) }
-        channel(.main)?.send(107, le32(1) + le32(2) + le64(0) + le32(UInt32(config.count)) + config)
+        agentQueue.async { [self] in
+            guard config != size else { return }
+            size = config
+            // Сервер разрешает 10 сообщений за соединение и пополняет счёт, только когда их читает агент SPICE.
+            // В Windows его нет, а лишнее сообщение считается нарушением. Поэтому подключаемся заново: счёт начнётся сначала.
+            // В Linux агент появится и пополнит счёт: до этого размер подождёт, а картинка просто растянется.
+            // Подключаться заново при загрузке ядра опасно: недорисованный кадр останавливает видеокарту насовсем.
+            if !talks, queue.tokens == 0, onCopy == nil { lost(); return }
+            queue.latest = Self.message(2, config)
+            flush()
+        }
+    }
+    /// Сервер закрыл соединение, хотя машина могла и не выключаться (так бывает при смене драйвера). Сообщаем один раз.
+    private func lost() {
+        let first = lock.withLock { () -> Bool in defer { closed = true }; return !closed }
+        guard first else { return }
+        lock.withLock { Array(channels.values) }.forEach { $0.close() }
+        handler.closed()
     }
     public func close() {
         lock.withLock { closed = true; return Array(channels.values) }.forEach { $0.close() }
@@ -153,6 +253,7 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
         private let queue = DispatchQueue(label: "okno.spice.write", qos: .userInteractive)
         private var isOpen = true   // только на queue
         private var window = 0, received = 0   // только в потоке чтения
+        var ended: @Sendable () -> Void = {}   // задаётся до run
 
         init(_ path: String, kind: Kind, session: UInt32) throws {
             fd = try UnixSocket.connect(path)
@@ -162,7 +263,7 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
 
         private func link(_ session: UInt32) throws {
             // Общие возможности: выбор входа, вход по билету, короткий заголовок.
-            let own: UInt32 = kind == .display ? 1 << 1 | 1 << 7 : 0   // MONITORS_CONFIG, GL_SCANOUT
+            let own: UInt32 = kind == .display ? 1 << 1 | 1 << 7 : kind == .main ? 1 << 2 : 0   // MONITORS_CONFIG, GL_SCANOUT; AGENT_CONNECTED_TOKENS
             let body = le32(session) + Data([kind.rawValue, 0]) + le32(1) + le32(1) + le32(18) + le32(0b1011) + le32(own)
             try write(Data("REDQ".utf8) + le32(2) + le32(2) + le32(UInt32(body.count)) + body)
             let head = try read(16)
@@ -207,6 +308,7 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
                     }
                 } catch {}
                 queue.sync { isOpen = false; Darwin.close(fd) }
+                ended()
             }
             thread.name = "okno.spice.\(kind)"
             thread.qualityOfService = .userInteractive
@@ -264,6 +366,33 @@ public final class SpiceClient: GuestDisplay, @unchecked Sendable {
             }
         }
     }
+}
+
+/// Очередь к агенту SPICE. Сообщение делится на части по 2 КБ, на каждую нужно разрешение сервера,
+/// и между частями одного сообщения ничего другого быть не должно.
+struct AgentQueue {
+    var tokens = 0
+    /// Размер окна: важен только последний, поэтому он не копится и идёт раньше остальных.
+    var latest: Data?
+    private var parts: [(data: Data, last: Bool)] = []
+    private var inside = false
+
+    mutating func add(_ message: Data) {
+        for at in stride(from: 0, to: message.count, by: 2048) {
+            let end = min(at + 2048, message.count)
+            parts.append((message.subdata(in: at..<end), end == message.count))
+        }
+    }
+    mutating func next() -> Data? {
+        guard tokens > 0 else { return nil }
+        if !inside, let new = latest { latest = nil; tokens -= 1; return new }
+        guard !parts.isEmpty else { return nil }
+        tokens -= 1
+        let part = parts.removeFirst()
+        inside = !part.last
+        return part.data
+    }
+    mutating func clear() { parts = []; inside = false; latest = nil }
 }
 
 func le16(_ v: UInt16) -> Data { Data([UInt8(v & 255), UInt8(v >> 8)]) }

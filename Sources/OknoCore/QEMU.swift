@@ -74,12 +74,13 @@ public struct QEMU: Sendable {
             // Размер окна SPICE передаёт видеокарте только при подключённом агенте. Его роль играет
             // второй порт платы: Windows им не пользуется. Мышь при этом остаётся планшетом USB.
             ["-L", engine.share,
-             "-device", "virtio-ramfb-gl,hostmem=8G,blob=true,neptune=true,refresh_rate=\(refresh * 1000)" + size,
+             "-device", (vm.isWindows ? "virtio-ramfb-gl,hostmem=8G,blob=true,neptune=true" : "virtio-gpu-gl-pci") + ",refresh_rate=\(refresh * 1000)" + size,
              "-spice", "unix=on,addr=\(e(paths.display)),disable-ticketing=on,image-compression=off,playback-compression=off,streaming-video=off,agent-mouse=off,gl=es",
-             "-chardev", "spicevmc,id=vdagent,name=vdagent", "-serial", "null", "-serial", "chardev:vdagent"]
+             "-chardev", "spicevmc,id=vdagent,name=vdagent"]
+                + (vm.isWindows ? ["-serial", "null", "-serial", "chardev:vdagent"] : ["-device", "virtio-serial-pci", "-device", "virtserialport,chardev=vdagent,name=com.redhat.spice.0"])
         } else {
             // Прошивка UTM не показывает экран через ramfb. virtio-ramfb видна и ей, и Windows без драйверов.
-            ["-device", vm.display == .basic ? (library == nil ? "ramfb" : "virtio-ramfb") : "virtio-gpu-pci" + size,
+            ["-device", vm.isWindows && vm.display == .basic ? (library == nil ? "ramfb" : "virtio-ramfb") : "virtio-gpu-pci" + size,
              "-display", "none", "-vnc", "unix:\(e(paths.display))"]
         }
         var a = ((engine?.library("qemu-aarch64-softmmu") ?? library).map { [$0] } ?? []) + [
@@ -90,7 +91,7 @@ public struct QEMU: Sendable {
             "-cpu", "host",
             "-smp", "cpus=\(vm.cpus),sockets=1,cores=\(vm.cpus),threads=1",
             "-m", "\(vm.memoryGB)G",
-            "-rtc", "base=localtime",
+            "-rtc", vm.isWindows ? "base=localtime" : "base=utc",
             "-nodefaults",
             "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=\(Self.escape(firmwareCode))",
             "-drive", "if=pflash,unit=1,format=raw,file=\(e(paths.vars))",
@@ -114,6 +115,16 @@ public struct QEMU: Sendable {
             a += ["-audiodev", "coreaudio,id=snd0", "-device", "intel-hda",
                   "-device", (vm.microphone ? "hda-duplex" : "hda-output") + ",audiodev=snd0"]
         }
+        if !vm.isWindows {   // папки Mac для Linux: 9p вместо Samba
+            for (tag, folder) in LinuxTools.tagged(vm.shares) {
+                a += ["-fsdev", "local,id=\(tag),security_model=none,path=\(Self.escape(folder.path))" + (folder.readOnly ? ",readonly=on" : ""),
+                      "-device", "virtio-9p-pci,fsdev=\(tag),mount_tag=\(tag)"]
+            }
+            a += ["-device", "virtio-rng-pci"]
+            // Гостевой агент QEMU поправляет часы после паузы и сна Mac.
+            a += (engine == nil ? ["-device", "virtio-serial-pci"] : [])
+                + ["-chardev", "socket,id=qga,path=\(e(paths.guestAgent)),server=on,wait=off", "-device", "virtserialport,chardev=qga,name=org.qemu.guest_agent.0"]
+        }
         func cdrom(_ id: String, _ file: String, boot: Bool = false) {
             a += ["-drive", "if=none,id=\(id),media=cdrom,format=raw,readonly=on,file=\(Self.escape(file))",
                   "-device", "usb-storage,bus=usb.0,drive=\(id)" + (boot ? ",bootindex=1" : "")]
@@ -121,7 +132,8 @@ public struct QEMU: Sendable {
         if vm.installing {
             if let iso = vm.windowsISO { cdrom("cdwin", iso, boot: true) }
         }
-        cdrom("cdtools", paths.answerISO.path)
+        // Установщик Debian принимает второй диск за диск с пакетами и останавливается с ошибкой.
+        if vm.isWindows || !vm.installing { cdrom("cdtools", paths.answerISO.path) }
         if let iso = vm.driversISO { cdrom("cddrv", iso) }
         return a
     }
@@ -173,13 +185,17 @@ public struct QEMU: Sendable {
 
     public func snapshots(paths: VMPaths) throws -> [Snapshot] {
         struct Info: Decodable { var snapshots: [Snapshot]? }
-        let data = try Shell.run(img, ["info", "--output=json", paths.disk.path])
+        let data = try Shell.run(img, ["info", "-U", "--output=json", paths.disk.path])
         return try JSONDecoder().decode(Info.self, from: data).snapshots ?? []
     }
 
     /// action: -c создать, -a вернуться, -d удалить
     public func snapshot(_ action: String, _ name: String, paths: VMPaths) throws {
-        try Shell.run(img, ["snapshot", action, name, paths.disk.path])
+        // Диск мог ещё не освободиться: его только что читали или машина едва закрылась.
+        for attempt in 0..<10 {
+            do { try Shell.run(img, ["snapshot", action, name, paths.disk.path]); return }
+            catch { guard attempt < 9, error.localizedDescription.contains("lock") else { throw error }; Thread.sleep(forTimeInterval: 0.5) }
+        }
     }
 }
 

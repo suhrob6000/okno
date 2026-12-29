@@ -2,7 +2,9 @@ import Foundation
 
 public struct OknoError: LocalizedError {
     public let message: String
-    public init(_ message: String) { self.message = message }
+    /// Готовый текст, например ответ QEMU. Литералы выбирают второй вариант и переводятся.
+    @_disfavoredOverload public init(_ message: String) { self.message = message }
+    public init(_ message: String.LocalizationValue) { self.message = String(localized: message) }
     public var errorDescription: String? { message }
 }
 
@@ -14,7 +16,7 @@ public func debugLog(_ text: @autoclosure () -> String) {
 
 public enum Shell {
     @discardableResult
-    public static func run(_ tool: String, _ args: [String], input: String? = nil) throws -> Data {
+    public static func run(_ tool: String, _ args: [String], input: String? = nil, stop: Stop? = nil) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = args
@@ -28,16 +30,30 @@ public enum Shell {
         let stdin = Pipe()
         process.standardInput = input == nil ? FileHandle.nullDevice : stdin
         try process.run()
+        stop?.watch(process)
+        defer { stop?.watch(nil) }
         if let input {
             try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
             try? stdin.fileHandleForWriting.close()
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        if stop?.stopped == true { throw CancellationError() }
         guard process.terminationStatus == 0 else {
             let err = (try? String(contentsOf: errURL, encoding: .utf8)) ?? ""
             throw OknoError("\((tool as NSString).lastPathComponent): \(err.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         return data
     }
+}
+
+/// Прерывает долгую работу: завершает программу, которая сейчас выполняется, и не даёт начать следующую.
+public final class Stop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var flag = false
+    public init() {}
+    public var stopped: Bool { lock.withLock { flag } }
+    public func stop() { lock.withLock { flag = true; process?.terminate() } }
+    func watch(_ new: Process?) { lock.withLock { process = new; if flag { new?.terminate() } } }
 }

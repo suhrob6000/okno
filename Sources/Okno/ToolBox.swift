@@ -7,6 +7,7 @@ import ImageIO
 import IOKit.pwr_mgt
 import OknoCore
 import PDFKit
+import SwiftUI
 import UniformTypeIdentifiers
 import Vision
 
@@ -19,8 +20,21 @@ struct Tool: Identifiable {
         case panel(Panel)
     }
     enum Panel: String { case timer, stopwatch, countdown, units, clocks, password, qr, duplicates, large }
-    enum Group: String, CaseIterable { case screen = "Экран", files = "Файлы и медиа", time = "Время", system = "Система" }
+    enum Group: CaseIterable {
+        case screen, files, time, system
+        var title: LocalizedStringKey {
+            switch self {
+            case .screen: "Экран"
+            case .files: "Файлы и медиа"
+            case .time: "Время"
+            case .system: "Система"
+            }
+        }
+    }
     let name: String, icon: String, hint: String, group: Group, kind: Kind
+    init(name: String.LocalizationValue, icon: String, hint: String.LocalizationValue, group: Group, kind: Kind) {
+        self.name = String(localized: name); self.icon = icon; self.hint = String(localized: hint); self.group = group; self.kind = kind
+    }
     var id: String { name }
 }
 
@@ -135,11 +149,11 @@ final class ToolBox: ObservableObject {
     }
 
     func capture(_ options: [String]) async throws -> String? {
-        let url = Self.stamp("Снимок")
+        let url = Self.stamp(String(localized: "Снимок"))
         guard try await shoot(options, to: url) else { return nil }
         if let image = NSImage(contentsOf: url) { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([image]) }
         result = url
-        return "Снимок на рабочем столе и в буфере обмена"
+        return String(localized: "Снимок на рабочем столе и в буфере обмена")
     }
 
     func recognize() async throws -> String? {
@@ -147,10 +161,10 @@ final class ToolBox: ObservableObject {
         defer { try? FileManager.default.removeItem(at: url) }
         guard try await shoot(["-i"], to: url) else { return nil }
         let text = try await background { try Self.text(in: url) }
-        guard !text.isEmpty else { return "Текст не найден" }
+        guard !text.isEmpty else { return String(localized: "Текст не найден") }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        return "Скопировано: \(text.prefix(120))"
+        return String(localized: "Скопировано: \(String(text.prefix(120)))")
     }
 
     nonisolated static func text(in url: URL) throws -> String {
@@ -166,7 +180,7 @@ final class ToolBox: ObservableObject {
         let hex = String(format: "#%02X%02X%02X", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(hex, forType: .string)
-        return "\(hex) в буфере обмена"
+        return String(localized: "\(hex) в буфере обмена")
     }
 
     private func hideDesktop(_ on: Bool) {
@@ -184,7 +198,7 @@ final class ToolBox: ObservableObject {
 
     func zip(_ files: [URL]) async throws -> String? {
         guard let first = files.first else { return nil }
-        let name = files.count == 1 ? first.lastPathComponent : "Архив"
+        let name = files.count == 1 ? first.lastPathComponent : String(localized: "Архив")
         let target = Self.free(first.deletingLastPathComponent().appendingPathComponent(name + ".zip"))
         try await background {
             if files.count == 1 { try Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, target.path]); return }
@@ -209,7 +223,7 @@ final class ToolBox: ObservableObject {
 
     func convert(_ files: [URL], to type: UTType, limit: Int?) async throws -> String? {
         let made = try await background { try files.map { try Self.convert($0, to: type, limit: limit) } }
-        return made.last.map { _ = done($0); return made.count == 1 ? "Готово: \($0.lastPathComponent)" : "Готово, файлов: \(made.count)" }
+        return made.last.map { _ = done($0); return made.count == 1 ? String(localized: "Готово: \($0.lastPathComponent)") : String(localized: "Готово, файлов: \(made.count)") }
     }
 
     nonisolated static func convert(_ file: URL, to type: UTType, limit: Int?) throws -> URL {
@@ -229,7 +243,7 @@ final class ToolBox: ObservableObject {
 
     func mergePDF(_ files: [URL]) async throws -> String? {
         guard files.count > 1 else { throw OknoError("Выберите хотя бы два PDF") }
-        let target = Self.free(files[0].deletingLastPathComponent().appendingPathComponent("Объединённый.pdf"))
+        let target = Self.free(files[0].deletingLastPathComponent().appendingPathComponent(String(localized: "Объединённый") + ".pdf"))
         try await background { try Self.merge(files, to: target) }
         return done(target)
     }
@@ -289,7 +303,7 @@ final class ToolBox: ObservableObject {
         return done(target)
     }
 
-    @discardableResult private func done(_ url: URL) -> String { result = url; return "Готово: \(url.lastPathComponent)" }
+    @discardableResult private func done(_ url: URL) -> String { result = url; return String(localized: "Готово: \(url.lastPathComponent)") }
 
     static func qr(_ text: String) -> CGImage? {
         let filter = CIFilter.qrCodeGenerator()
@@ -344,7 +358,7 @@ final class ToolBox: ObservableObject {
                 self?.timerEnd = nil
                 NSSound(named: "Glass")?.play()
                 NSApp.requestUserAttention(.criticalRequest)
-                self?.message = "Время вышло"
+                self?.message = String(localized: "Время вышло")
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -356,7 +370,7 @@ final class ToolBox: ObservableObject {
 
     private func keepAwake() {
         if awake, assertion == 0 {
-            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Okno: не засыпать" as CFString, &assertion)
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), String(localized: "Okno: не засыпать") as CFString, &assertion)
         } else if !awake, assertion != 0 { IOPMAssertionRelease(assertion); assertion = 0 }
     }
 
@@ -366,9 +380,9 @@ final class ToolBox: ObservableObject {
             guard let v = try? $0.resourceValues(forKeys: Set(keys)) else { return false }
             return v.volumeIsRootFileSystem != true && v.volumeIsLocal == true && v.volumeIsInternal != true
         }
-        guard !disks.isEmpty else { return "Внешних дисков нет" }
+        guard !disks.isEmpty else { return String(localized: "Внешних дисков нет") }
         for disk in disks { try await background { try NSWorkspace.shared.unmountAndEjectDevice(at: disk) } }
-        return "Извлечено дисков: \(disks.count)"
+        return String(localized: "Извлечено дисков: \(disks.count)")
     }
 
     private static func microphone() -> AudioObjectID? {
@@ -388,7 +402,7 @@ final class ToolBox: ObservableObject {
         var address = Self.muteAddress, value = UInt32(on ? 1 : 0)
         guard let id = Self.microphone(), AudioObjectSetPropertyData(id, &address, 0, nil, 4, &value) == noErr else {
             failed = true
-            message = "Микрофон не найден или не выключается программно"
+            message = String(localized: "Микрофон не найден или не выключается программно")
             if on { DispatchQueue.main.async { self.muted = false } }
             return
         }

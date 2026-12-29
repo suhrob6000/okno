@@ -9,7 +9,9 @@ final class Store: ObservableObject {
     @Published var states: [UUID: RunState] = [:] { didSet { if states != oldValue { statesChanged() } } }
     @Published var snapshots: [UUID: [Snapshot]] = [:]
     @Published var qemu = QEMU.locate()
-    @Published var error: String?
+    @Published var error: String? { didSet { if let error { errors = (errors + ["\(Date().formatted(.iso8601)) \(error)"]).suffix(50) } } }
+    /// Последние ошибки для отчёта; наружу уходят только очищенными.
+    private(set) var errors: [String] = []
     @Published var busy: String?
 
     @Published private(set) var sessions: [UUID: Session] = [:]
@@ -35,7 +37,7 @@ final class Store: ObservableObject {
             }
         }
         server.failed = { [weak self] text in
-            MainActor.assumeIsolated { self?.error = "Связь с агентом Windows не работает: \(text)" }
+            MainActor.assumeIsolated { self?.error = String(localized: "Связь с агентом Windows не работает: \(text)") }
         }
         Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pauseIdle() } }
         Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.snapshotDaily() } }
@@ -48,8 +50,13 @@ final class Store: ObservableObject {
             MainActor.assumeIsolated { self?.sessions.values.forEach { $0.refreshVolumes(without: url) } }
         }
         Toasts.shared.start()
+        memory.start(self)
+        Toasts.shared.relief = { [weak self] id, off in
+            guard let self, let vm = vms.first(where: { $0.id == id }), state(vm) == .running else { return }
+            off ? shutdown(vm) : pause(vm)
+        }
         Toasts.shared.opened = { [weak self] id in if let vm = self?.vms.first(where: { $0.id == id }) { self?.open(vm) } }
-        do { try server.start() } catch { self.error = "Связь с агентом Windows не работает: \(error.localizedDescription)" }
+        do { try server.start() } catch { self.error = String(localized: "Связь с агентом Windows не работает: \(error.localizedDescription)") }
     }
 
     private func vm(_ token: String?) -> VMConfig? { { let same = vms.filter { $0.token == token }; return same.first { sessions[$0.id] != nil } ?? same.first }() }
@@ -61,11 +68,14 @@ final class Store: ObservableObject {
             if vm.installing {
                 vm.installing = false
                 if message["gpu"] as? Bool == true { vm.display = .virtio }
+                let secret = SetupPassword.exists(paths(vm))
+                SetupPassword.remove(paths(vm))
                 save(vm)
-                // Новый драйвер экрана работает только с другой видеокартой, поэтому Windows запускается заново.
-                if vm.display == .virtio { restart(vm) }
+                // Новый драйвер экрана работает только с другой видеокартой, а диск с паролем нужно собрать заново,
+                // поэтому Windows запускается ещё раз. Пока она выключена, снимаем чистую систему.
+                if vm.display == .virtio || secret { clean.insert(vm.id); restart(vm) }
             } else if restarting.contains(vm.id) { restart(vm) }   // Windows успела перезагрузиться сама и запрос пропустила
-            session.attach(link)
+            session.attach(link, version: message["version"] as? String ?? "", build: message["system"] as? String ?? "")
         } else { session.handle(message) }
     }
 
@@ -84,18 +94,28 @@ final class Store: ObservableObject {
     func paths(_ vm: VMConfig) -> VMPaths { VMPaths(root: root, id: vm.id) }
     func state(_ vm: VMConfig) -> RunState { states[vm.id] ?? .off }
     var hasRunning: Bool { !processes.isEmpty }
+    /// Идёт работа с файлами машины, которую нельзя оборвать выходом.
+    var isBusy: Bool { busy != nil || !starting.isEmpty }
+    /// Загрузка продолжится при следующем запуске, а программы сборки образа надо остановить сейчас.
+    func cancelLoading() {
+        guard let old = loading else { return }
+        old.stop.stop(); old.task.cancel()
+        ending = old.task
+        loading = nil
+    }
 
     private func load() {
         let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         vms = folders.compactMap {
             guard let data = try? Data(contentsOf: $0.appendingPathComponent("config.json")) else { return nil }
-            return try? JSONDecoder().decode(VMConfig.self, from: data)
+            return (try? JSONDecoder().decode(VMConfig.self, from: data)).map(Host.honest)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     func save(_ vm: VMConfig) {
         do {
             try JSONEncoder().encode(vm).write(to: paths(vm).config, options: .atomic)
+            if !vm.installing { SetupPassword.remove(paths(vm)) }
             if let i = vms.firstIndex(where: { $0.id == vm.id }) { vms[i] = vm } else { vms.append(vm) }
             sessions[vm.id]?.applySettings(vm)
         } catch { self.error = error.localizedDescription }
@@ -108,32 +128,146 @@ final class Store: ObservableObject {
         catch { self.error = error.localizedDescription; return nil }
     }
 
-    func create(_ vm: VMConfig) async -> Bool {
-        guard let qemu, let iso = vm.windowsISO else { return false }
+    /// password — только для установки Windows: в настройки машины он не попадает.
+    func create(_ vm: VMConfig, password: String = "") async -> Bool {
+        guard let qemu, vm.windowsISO != nil || vm.download != nil else { return false }
+        let iso = vm.windowsISO
         let paths = paths(vm)
-        let done: Void? = await background("Создаю машину…") {
-            guard try ISOCheck.isARM64(iso) else {
-                throw OknoError("Это образ не для ARM64. На Apple Silicon нужен образ Windows 11 ARM64.")
+        let done: Void? = await background(String(localized: "Создаю машину…")) {
+            if let iso, try !ISOCheck.isARM64(iso) { throw OknoError("Это образ не для ARM64. На Apple Silicon нужна система для ARM64.") }
+            do {
+                if vm.isWindows, vm.account?.isEmpty == false { try SetupPassword.save(password, paths: paths) }
+                try qemu.createFiles(for: vm, paths: paths)
             }
-            do { try qemu.createFiles(for: vm, paths: paths) }
             catch { try? FileManager.default.removeItem(at: paths.folder); throw error }
         }
         guard done != nil else { return false }
         save(vm)
+        if vm.download != nil { download(vm) }
         return true
+    }
+
+    // MARK: Загрузка систем
+
+    struct Download { var text: String, done: Int64 = 0, total: Int64 = 0, rate = 0.0, error: String? = nil }
+    @Published private(set) var downloads: [UUID: Download] = [:]
+    private var loading: (id: UUID, stop: Stop, task: Task<Void, Never>)?
+    private var ending: Task<Void, Never>?
+    private var imagesFolder: URL { root.appendingPathComponent("Images") }
+
+    /// Качает официальный образ, а потом сама начинает установку. Обрыв и перезапуск Okno загрузку не сбрасывают.
+    func download(_ vm: VMConfig) {
+        guard var vm = vms.first(where: { $0.id == vm.id }), let language = vm.download, loading?.id != vm.id else { return }
+        if vm.downloadStopped == true { vm.downloadStopped = nil; save(vm) }
+        guard loading == nil else {
+            downloads[vm.id] = Download(text: String(localized: "Начнётся, когда закончится другая загрузка"))
+            return
+        }
+        downloads[vm.id] = Download(text: String(localized: "Ищу свежий образ…"))
+        let id = vm.id, system = vm.system, folder = imagesFolder
+        let awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Okno: system download")
+        let meter = Meter()
+        let show: @Sendable (Int64, Int64) -> Void = { [weak self] done, total in
+            guard let rate = meter.step(done) else { return }
+            Task { @MainActor in if self?.loading?.id == id { self?.downloads[id] = Download(text: String(localized: "Скачиваю \(system.name)"), done: done, total: total, rate: rate) } }
+        }
+        let step: @Sendable (String) -> Void = { [weak self] text in Task { @MainActor in if self?.loading?.id == id { self?.downloads[id] = Download(text: text) } } }
+        let stop = Stop(), previous = ending
+        loading = (id, stop, Task { [weak self] in
+            defer { ProcessInfo.processInfo.endActivity(awake) }
+            await previous?.value   // прежняя загрузка могла ещё не отпустить файлы
+            do {
+                try Task.checkCancellation()
+                let iso = try await Self.image(system, language: language, folder: folder, stop: stop, progress: show, step: step)
+                try Task.checkCancellation()
+                guard let self else { return }
+                loading = nil
+                downloads[id] = nil
+                guard var new = vms.first(where: { $0.id == id }) else { return }
+                new.windowsISO = iso.path
+                new.download = nil
+                save(new)
+                start(new)
+                nextDownload()
+            } catch {
+                guard let self, loading?.id == id, !Task.isCancelled else { return }
+                loading = nil
+                downloads[id] = Download(text: "", error: error.localizedDescription)
+                nextDownload()
+            }
+        })
+    }
+    private func nextDownload() {
+        if loading == nil, let vm = vms.first(where: { $0.download != nil && $0.downloadStopped != true && downloads[$0.id]?.error == nil }) { download(vm) }
+    }
+    func downloadTitle(_ vm: VMConfig) -> String? {
+        guard vm.download != nil else { return nil }
+        guard let d = downloads[vm.id], d.error == nil else { return String(localized: "Загрузка остановлена") }
+        return d.total > 0 ? String(localized: "Скачивание: \(Int(d.done * 100 / d.total))%") : String(localized: "Подготовка")
+    }
+    /// Скачанные образы, которые сейчас не нужны ни одной установке.
+    func removeImages() {
+        let fm = FileManager.default
+        let used = Set(vms.filter { $0.installing || state($0) != .off }.compactMap(\.windowsISO))
+        let active = loading != nil || vms.contains { $0.download != nil }
+        let files = ((try? fm.contentsOfDirectory(at: imagesFolder, includingPropertiesForKeys: [.totalFileAllocatedSizeKey])) ?? [])
+            .filter { ImageCatalog.isDownloaded($0.lastPathComponent) && !used.contains($0.path) && !(active && $0.pathExtension != "iso") }
+        let size = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0) }
+        let alert = NSAlert()
+        guard !files.isEmpty else {
+            alert.messageText = String(localized: "Лишних образов нет")
+            alert.runModal()
+            return
+        }
+        alert.messageText = String(localized: "Удалить скачанные образы?")
+        alert.informativeText = String(localized: "Освободится \(size.formatted(.byteCount(style: .file))). Установленным системам образы не нужны, а для новой установки Okno скачает их заново.")
+            + "\n\n" + files.map(\.lastPathComponent).joined(separator: "\n")
+        alert.addButton(withTitle: String(localized: "Удалить"))
+        alert.addButton(withTitle: String(localized: "Отмена"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            for file in files { try fm.removeItem(at: file) }
+            for var vm in vms where vm.windowsISO.map({ path in files.contains { $0.path == path } }) == true { vm.windowsISO = nil; save(vm) }
+        } catch { self.error = error.localizedDescription }
+    }
+    func stopDownload(_ vm: VMConfig) {
+        downloads[vm.id] = nil
+        if var new = vms.first(where: { $0.id == vm.id }), new.download != nil { new.downloadStopped = true; save(new) }
+        if loading?.id == vm.id { cancelLoading(); nextDownload() }
+    }
+
+    private nonisolated static func image(_ system: GuestSystem, language: String, folder: URL, stop: Stop, progress: @escaping @Sendable (Int64, Int64) -> Void,
+                                          step: @escaping @Sendable (String) -> Void) async throws -> URL {
+        let source: SystemImage
+        switch system {
+        case .windows: source = try await ImageCatalog.windows(language: language)
+        case .ubuntu: source = try await ImageCatalog.ubuntu()
+        case .debian: source = try await ImageCatalog.debian()
+        case .other: throw OknoError("Для этой системы нужен свой образ")
+        }
+        guard system.isWindows else { return try await Downloader.fetch(source, to: folder, progress: progress) }
+        let iso = folder.appendingPathComponent((source.file as NSString).deletingPathExtension + ".iso")
+        if FileManager.default.fileExists(atPath: iso.path) { return iso }
+        let esd = try await Downloader.fetch(source, to: folder, reserve: WindowsImage.space, progress: progress)
+        try await withTaskCancellationHandler { try await Task.detached { try WindowsImage.build(esd: esd, to: iso, stop: stop, step: step) }.value } onCancel: { stop.stop() }
+        try Task.checkCancellation()
+        try? FileManager.default.removeItem(at: esd)
+        return iso
     }
 
     /// Драйвер Windows узнаёт размер монитора только при запуске машины.
     private static func guestScreen(_ vm: VMConfig) -> (width: Int, height: Int)? {
         guard let screen = NSScreen.main else { return nil }
         let k = vm.retina ? screen.backingScaleFactor : 1
+        // Linux меняет размер позже, когда проснётся агент SPICE, а до него должен подходить к новому окну.
+        guard vm.isWindows else { return (Int(1280 * k), Int(800 * k)) }
         let w = Int(screen.frame.width * k) / 8 * 8, h = Int(screen.frame.height * k) / 2 * 2
         return w >= 640 && h >= 400 ? (w, h) : nil
     }
 
     /// discard: всё, что изменится за этот сеанс, пропадёт после выключения.
     func start(_ vm: VMConfig, discard: Bool = false, mode: ViewMode? = nil, then ready: ((Session) -> Void)? = nil) {
-        guard qemu != nil, processes[vm.id] == nil, starting.insert(vm.id).inserted else { return }
+        guard qemu != nil, vm.download == nil, processes[vm.id] == nil, starting.insert(vm.id).inserted else { return }
         Task {
             defer { starting.remove(vm.id) }
             guard await allowed(vm) else { return }
@@ -141,7 +275,7 @@ final class Store: ObservableObject {
             if vm.bridged, !vm.installing {
                 let socket = paths(vm).network.path
                 do { try await Task.detached { try Bridge.open(socket: socket) }.value; bridge = true }
-                catch { self.error = "Windows запущена без отдельного адреса в сети. \(error.localizedDescription)" }
+                catch { self.error = String(localized: "Windows запущена без отдельного адреса в сети. \(error.localizedDescription)") }
             }
             launch(vm, discard: discard, mode: mode, bridge: bridge)
             if let session = sessions[vm.id] { ready?(session) }
@@ -156,13 +290,13 @@ final class Store: ObservableObject {
     func isLocked(_ vm: VMConfig) -> Bool { vm.needsAuth && !unlocked.contains(vm.id) }
     func allowed(_ vm: VMConfig) async -> Bool {
         guard isLocked(vm) else { return true }
-        guard await Owner.confirm("открыть «\(vm.name)»") else { return false }
+        guard await Owner.confirm(String(localized: "открыть «\(vm.name)»")) else { return false }
         unlocked.insert(vm.id)
         return true
     }
     func setProtection(_ on: Bool, _ vm: VMConfig) {
         Task {
-            guard await Owner.confirm(on ? "защитить «\(vm.name)»" : "снять защиту с «\(vm.name)»"),
+            guard await Owner.confirm(on ? String(localized: "защитить «\(vm.name)»") : String(localized: "снять защиту с «\(vm.name)»")),
                   var new = vms.first(where: { $0.id == vm.id }) else { return }
             new.needsAuth = on
             unlocked.insert(vm.id)
@@ -176,33 +310,38 @@ final class Store: ObservableObject {
     func launch(address: URL) {
         // Только в проверочной сборке: сообщение агенту или создание значка.
         if LauncherApps.scheme != "okno", ProcessInfo.processInfo.environment["OKNO_DEBUG"] != nil, let text = address.query?.removingPercentEncoding {
+            if address.host == "state", text == "on", let vm = vms.first { start(vm) }
+            if address.host == "center" { ControlCenter.debugWindow(self, text) }
             for (id, session) in sessions {
                 if address.host == "agent", let m = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] { session.ask(m) }
                 if address.host == "mode", let mode = ViewMode(rawValue: text) { session.setMode(mode) }
                 if address.host == "window" { session.debug(text) }
+                if address.host == "state", let vm = vms.first(where: { $0.id == id }) { ["off": shutdown, "pause": pause, "resume": resume][text]?(vm) }
+                if address.host == "pressure" { memory.changed(text == "on") }
+                if address.host == "report" { Task { try? Diagnostics.zip(await report(), to: URL(fileURLWithPath: text)) } }
                 if address.host == "pin", let vm = vms.first(where: { $0.id == id }), let app = session.apps.first(where: { $0.name == text }) { Task { await pin(app, vm, dock: false) } }
             }
             return
         }
-        if address.host == "start" {
+        if address.host == "start" || address.host == "program" {
             // Только показ и запуск того, что Windows сама прислала в списке программ.
             guard let id = UUID(uuidString: address.deletingLastPathComponent().lastPathComponent), let session = sessions[id],
                   let vm = vms.first(where: { $0.id == id }), !isLocked(vm) else { return }
             if state(vm) == .paused { resume(vm) }
-            session.start(address.lastPathComponent)
+            if address.host == "program" { session.program(address.lastPathComponent) } else { session.start(address.lastPathComponent) }
             return
         }
         guard address.host == "launch", let id = UUID(uuidString: address.lastPathComponent) else { return }
         guard let vm = vms.first(where: { $0.pinned.contains { $0.id == id } }), let launcher = vm.pinned.first(where: { $0.id == id }) else {
-            error = "Эта программа больше не связана с Okno. Удалите её значок и создайте новый."
+            error = String(localized: "Эта программа больше не связана с Okno. Удалите её значок и создайте новый.")
             return
         }
         run(vm, mode: .coherence) { $0.launch(path: launcher.path) }
     }
     /// Открывает файлы Mac в Windows; если машин несколько, выбирает работающую.
     func open(files: [URL]) {
-        let ready = vms.filter { !$0.installing }
-        guard let vm = ready.first(where: { state($0) != .off }) ?? ready.first else { error = "Нет машины с установленной Windows."; return }
+        let ready = vms.filter { $0.isWindows && !$0.installing }
+        guard let vm = ready.first(where: { state($0) != .off }) ?? ready.first else { error = String(localized: "Нет машины с установленной Windows."); return }
         run(vm) { $0.open(files: files) }
     }
     private func run(_ vm: VMConfig, mode: ViewMode? = nil, _ work: @escaping (Session) -> Void) {
@@ -216,7 +355,22 @@ final class Store: ObservableObject {
         }
     }
     func setMode(_ mode: ViewMode, _ vm: VMConfig) { Task { if await allowed(vm) { sessions[vm.id]?.setMode(mode) } } }
-    func launch(_ app: GuestApp, _ vm: VMConfig) { run(vm) { $0.launch(path: app.path) } }
+    func launch(_ app: GuestApp, _ vm: VMConfig, remember: Bool = true) {
+        if remember, var new = vms.first(where: { $0.id == vm.id }), new.recent.first?.path != app.path {
+            let old = new.recent.first { $0.path == app.path }
+            new.recent = Array(([old ?? Launcher(name: app.name, path: app.path)] + new.recent.filter { $0.path != app.path }).prefix(6))
+            save(new)
+        }
+        run(vm) { $0.launch(path: app.path) }
+    }
+    /// Автоматический профиль: ресурсы следующего запуска по нагрузке этого.
+    private func learn(_ vm: VMConfig) {
+        guard let load = sessions[vm.id]?.load, var new = vms.first(where: { $0.id == vm.id }), new.profile == .auto, !vm.installing else { return }
+        let next = load.next(cpus: new.cpus, memoryGB: new.memoryGB, host: Host.resources)
+        guard next != (new.cpus, new.memoryGB) else { return }
+        (new.cpus, new.memoryGB) = next
+        save(new)
+    }
     func pin(_ app: GuestApp, _ vm: VMConfig, dock: Bool) async {
         guard let session = sessions[vm.id], var new = vms.first(where: { $0.id == vm.id }) else { return }
         do {
@@ -283,30 +437,38 @@ final class Store: ObservableObject {
         Task { await session.usb(device, on: on, socket: socket) }
     }
 
-    private func launch(_ vm: VMConfig, discard: Bool, mode: ViewMode?, bridge: Bool) {
+    private func launch(_ config: VMConfig, discard: Bool, mode: ViewMode?, bridge: Bool) {
+        var vm = config
+        if !vm.isWindows {
+            let lost = LinuxTools.unavailable(vm.shares)
+            if !lost.isEmpty {
+                vm.shares.removeAll(where: lost.contains)
+                error = String(localized: "Папки недоступны и пока не подключены: \(lost.map(\.name).joined(separator: ", ")). Проверьте, что они на месте и что macOS разрешает Okno их открывать.")
+            }
+        }
+        let paths = paths(vm)
         guard let qemu, processes[vm.id] == nil else { return }
         // У копии тот же ключ агента, что у оригинала.
         if let twin = vms.first(where: { $0.id != vm.id && $0.token == vm.token && processes[$0.id] != nil }) {
-            error = "Сначала завершите работу «\(twin.name)»: это копия той же машины."
+            error = String(localized: "Сначала завершите работу «\(twin.name)»: это копия той же машины.")
             return
         }
         for iso in [vm.installing ? vm.windowsISO : nil, vm.driversISO].compactMap({ $0 })
         where !FileManager.default.fileExists(atPath: iso) {
-            error = "Не найден образ: \(iso)"
+            error = String(localized: "Не найден образ: \(iso)")
             return
         }
-        let paths = paths(vm)
         try? FileManager.default.removeItem(at: paths.socket)
         try? FileManager.default.removeItem(at: paths.display)
         FileManager.default.createFile(atPath: paths.log.path, contents: nil)
         var server: SharedFolderServer?
-        let engine = vm.accelerated && !vm.installing ? Engine3D.bundled : nil
+        let engine = vm.accelerated && (!vm.installing || !vm.isWindows) ? Engine3D.bundled : nil
         do {
             try AnswerFile.refresh(for: vm, paths: paths, gpu: engine?.driver)
-            if !vm.shares.isEmpty, SharedFolderServer.isAvailable {
+            if vm.isWindows, !vm.shares.isEmpty, SharedFolderServer.isAvailable {
                 server = try SharedFolderServer(folders: vm.shares, folder: paths.shares)
             }
-        } catch { self.error = "Общие папки не подключены: \(error.localizedDescription)" }
+        } catch { self.error = String(localized: "Общие папки не подключены: \(error.localizedDescription)") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: engine?.launcher ?? qemu.system)
         process.arguments = qemu.arguments(for: vm, paths: paths, shares: server?.command, screen: Self.guestScreen(vm),
@@ -332,6 +494,7 @@ final class Store: ObservableObject {
             states[vm.id] = .running
             sessions[vm.id] = try Session(vm: vm, socket: paths.display.path, shares: server, is3D: engine != nil, mode: mode) { [weak self] in self?.error = $0 }
             let id = vm.id
+            sessions[id]?.agentSocket = paths.guestAgent.path
             sessions[id]?.closed = { [weak self] in self?.windowClosed(id) }
             sessions[id]?.wake = { [weak self] in self?.wake(id) }
             sessions[id]?.screenChosen = { [weak self] size, scale, coherence in
@@ -340,27 +503,42 @@ final class Store: ObservableObject {
                 if coherence { new.coherenceScale = scale } else { new.screenScale = scale }
                 self.save(new)
             }
-            if vm.installing { pressAnyKey(paths.socket.path) }
+            if vm.installing { if vm.isWindows { pressAnyKey(paths.socket.path) } else { insertTools(paths) } }
             if discard { temporary.insert(vm.id) } else { temporary.remove(vm.id) }
             snapshotDaily(vm)
         } catch { self.error = error.localizedDescription }
     }
 
     private var restarting: Set<UUID> = []
+    /// Только что установленные: перед вторым запуском с них снимают «Чистую систему».
+    private var clean: Set<UUID> = []
+    /// Следит за памятью Mac.
+    let memory = MemoryGuard()
     private func ended(_ vm: VMConfig, status: Int32) {
+        learn(vm)
         defer {
-            if restarting.remove(vm.id) != nil, status == 0, let fresh = vms.first(where: { $0.id == vm.id }) { start(fresh) }
+            let first = clean.remove(vm.id) != nil && status == 0
+            if restarting.remove(vm.id) != nil, status == 0, let fresh = vms.first(where: { $0.id == vm.id }) {
+                Task {
+                    if first { await snapshot("-c", String(localized: "Чистая система"), fresh) }
+                    start(fresh)
+                }
+            }
         }
         processes[vm.id] = nil
         states[vm.id] = .off
         unlocked.remove(vm.id)
         sessions.removeValue(forKey: vm.id)?.end()
         let paths = paths(vm)
+        if !vm.isWindows, var fresh = vms.first(where: { $0.id == vm.id }), fresh.installing, LinuxTools.isInstalled(vars: paths.vars) {
+            fresh.installing = false
+            save(fresh)
+        }
         try? FileManager.default.removeItem(at: paths.socket)
         SharedFolderServer.clear(paths.shares)   // там пароль этого запуска
         if status != 0 {
             let log = (try? String(contentsOf: paths.log, encoding: .utf8)) ?? ""
-            error = "QEMU завершился с ошибкой \(status).\n\(log.suffix(600))"
+            error = String(localized: "QEMU завершился с ошибкой \(status).\n\(String(log.suffix(600)))")
         }
     }
 
@@ -373,6 +551,19 @@ final class Store: ObservableObject {
                 if let read = try? QMP.bytesRead("cdwin", socket: socket), read > 24 << 20 { return }
                 _ = try? QMP.execute("send-key", ["keys": [["type": "qcode", "data": "spc"]]], socket: socket)
             }
+        }
+    }
+
+    /// Установщик Debian спотыкается о второй диск, поэтому диск OKNO появляется, когда система уже установлена.
+    private func insertTools(_ paths: VMPaths) {
+        guard !LinuxTools.isInstalled(vars: paths.vars) else { return }   // ставят заново поверх старой системы
+        Task.detached {
+            repeat {
+                try? await Task.sleep(for: .seconds(5))
+                guard LinuxTools.isInstalled(vars: paths.vars) else { continue }
+                do { try LinuxTools.insert(paths.answerISO, socket: paths.socket.path) } catch { debugLog("tools: \(error)") }
+                return
+            } while FileManager.default.fileExists(atPath: paths.socket.path)
         }
     }
 
@@ -428,7 +619,14 @@ final class Store: ObservableObject {
         }
     }
 
-    func startAutomatic() { vms.filter(\.startsWithApp).forEach { start($0) } }
+    func startAutomatic() {
+        vms.filter(\.startsWithApp).forEach { start($0) }
+        // Остатки сборки, которую прервал выход из Okno.
+        for old in (try? FileManager.default.contentsOfDirectory(at: imagesFolder, includingPropertiesForKeys: nil)) ?? [] where old.lastPathComponent.hasPrefix("build-") {
+            try? FileManager.default.removeItem(at: old)
+        }
+        nextDownload()
+    }
 
     /// Windows, которой давно не пользуются, сама встаёт на паузу.
     private func pauseIdle() {
@@ -449,7 +647,7 @@ final class Store: ObservableObject {
         // Пока Windows работает, Mac не засыпает сам; на паузе ему ничего не мешает.
         let running = states.values.contains(.running)
         if running, activity == nil {
-            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Работает Windows")
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: String(localized: "Работает Windows"))
         } else if !running, let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
     }
 
@@ -458,15 +656,16 @@ final class Store: ObservableObject {
         guard state(vm) == .off else { return }
         var copy = vm
         copy.id = UUID()
-        copy.name = vm.name + " — копия"
+        copy.name = vm.name + String(localized: " — копия")
         copy.pinned = []   // значки остаются у исходной машины
         let from = paths(vm), to = paths(copy)
-        let done: Void? = await background("Копирую машину…") {
+        let done: Void? = await background(String(localized: "Копирую машину…")) {
             let fm = FileManager.default
             do {
                 try fm.createDirectory(at: to.folder, withIntermediateDirectories: true)
                 try fm.copyItem(at: from.disk, to: to.disk)
                 try fm.copyItem(at: from.vars, to: to.vars)
+                if let password = SetupPassword.read(from) { try SetupPassword.save(password, paths: to) }
             } catch { try? fm.removeItem(at: to.folder); throw error }
         }
         if done != nil { save(copy) }
@@ -481,7 +680,7 @@ final class Store: ObservableObject {
         vm.installing = false
         vm.retina = true
         let paths = paths(vm), draft = vm
-        let ready: VMConfig? = await background("Импортирую диск, это займёт несколько минут…") {
+        let ready: VMConfig? = await background(String(localized: "Импортирую диск, это займёт несколько минут…")) {
             var vm = draft
             do { try qemu.importDisk(url, for: &vm, paths: paths) }
             catch { try? FileManager.default.removeItem(at: paths.folder); throw error }
@@ -495,7 +694,7 @@ final class Store: ObservableObject {
     func grow(_ vm: VMConfig, to size: Int) async {
         guard let qemu, state(vm) == .off, size > vm.diskGB else { return }
         let paths = paths(vm)
-        let done: Void? = await background("Увеличиваю диск…") { try qemu.growDisk(to: size, paths: paths) }
+        let done: Void? = await background(String(localized: "Увеличиваю диск…")) { try qemu.growDisk(to: size, paths: paths) }
         if done != nil { var new = vm; new.diskGB = size; save(new) }
     }
 
@@ -507,13 +706,15 @@ final class Store: ObservableObject {
 
     func screenshot(_ vm: VMConfig) {
         guard !isLocked(vm), let image = sessions[vm.id]?.screenshot() else { return }
-        ToolBox.save(image, name: "Windows")
+        ToolBox.save(image, name: vm.system.name)
     }
 
     func delete(_ vm: VMConfig) {
         do {
+            if SetupPassword.exists(paths(vm)) { SetupPassword.remove(paths(vm)); try? FileManager.default.removeItem(at: paths(vm).answerISO) }
             try FileManager.default.trashItem(at: paths(vm).folder, resultingItemURL: nil)
             vms.removeAll { $0.id == vm.id }
+            stopDownload(vm)
         } catch { self.error = error.localizedDescription }
     }
 
@@ -529,13 +730,25 @@ final class Store: ObservableObject {
     func snapshot(_ action: String, _ name: String, _ vm: VMConfig) async {
         let off = state(vm) == .off
         guard let qemu, off || action != "-a" else { return }
-        if temporary.contains(vm.id), !off { error = "Windows запущена без сохранения изменений, снимок не сохранится."; return }
+        if temporary.contains(vm.id), !off { error = String(localized: "Windows запущена без сохранения изменений, снимок не сохранится."); return }
         let paths = paths(vm)
-        await background("Работаю со снимком…") {
+        await background(String(localized: "Работаю со снимком…")) {
             if off { try qemu.snapshot(action, name, paths: paths) }
             else if action == "-c" { try LiveSnapshots.create(name, socket: paths.socket.path) }
             else { try LiveSnapshots.delete(name, socket: paths.socket.path) }
         }
         await loadSnapshots(vm)
+    }
+}
+
+/// Скорость загрузки; отвечает не чаще двух раз в секунду.
+private final class Meter: @unchecked Sendable {   // вызывается из одной очереди загрузки
+    private var last = Date.distantPast, bytes: Int64 = 0, rate = 0.0
+    func step(_ done: Int64) -> Double? {
+        let now = Date(), passed = now.timeIntervalSince(last)
+        guard passed > 0.5 else { return nil }
+        if passed < 60 { let new = Double(done - bytes) / passed; rate = rate == 0 ? new : rate * 0.9 + new * 0.1 }
+        last = now; bytes = done
+        return rate
     }
 }

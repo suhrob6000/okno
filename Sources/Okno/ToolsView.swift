@@ -18,7 +18,7 @@ struct ToolsView: View {
                 ForEach(Tool.Group.allCases, id: \.self) { group in
                     if !tools(group).isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(group.rawValue).font(.title3.weight(.semibold))
+                            Text(group.title).font(.title3.weight(.semibold))
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), spacing: 10)], spacing: 10) {
                                 ForEach(tools(group)) { tool in ToolTile(tool: tool) { open(tool) } }
                             }
@@ -84,7 +84,7 @@ private struct ToolTile: View {
                     .foregroundStyle(isOn ? Color.white : Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tool.name).fontWeight(.medium).lineLimit(1)
-                    Text(isOn ? "Включено" : tool.hint).font(.caption).lineLimit(1).foregroundStyle(isOn ? Color.white.opacity(0.85) : .secondary)
+                    Text(isOn ? String(localized: "Включено") : tool.hint).font(.caption).lineLimit(1).foregroundStyle(isOn ? Color.white.opacity(0.85) : .secondary)
                 }
                 Spacer(minLength: 0)
             }
@@ -101,7 +101,7 @@ private struct ToolTile: View {
             box.run(tool, files: urls)
             return true
         } isTargeted: { dropping = $0 && takesFiles }
-        .help(takesFiles ? "Нажмите или перетащите сюда файлы" : tool.hint)
+        .help(takesFiles ? String(localized: "Нажмите или перетащите сюда файлы") : tool.hint)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
@@ -185,7 +185,7 @@ private struct CountdownPanel: View {
 }
 
 private struct UnitsPanel: View {
-    private struct Family { let name: String, units: [(String, Dimension)] }
+    private struct Family { let name: LocalizedStringKey, units: [(LocalizedStringKey, Dimension)] }
     private let families = [
         Family(name: "Длина", units: [("мм", UnitLength.millimeters), ("см", UnitLength.centimeters), ("м", UnitLength.meters), ("км", UnitLength.kilometers), ("дюйм", UnitLength.inches), ("фут", UnitLength.feet), ("миля", UnitLength.miles)]),
         Family(name: "Вес", units: [("г", UnitMass.grams), ("кг", UnitMass.kilograms), ("т", UnitMass.metricTons), ("унция", UnitMass.ounces), ("фунт", UnitMass.pounds)]),
@@ -215,11 +215,11 @@ private struct UnitsPanel: View {
 }
 
 private struct ClocksPanel: View {
-    private let cities = [("Москва", "Europe/Moscow"), ("Ташкент", "Asia/Tashkent"), ("Душанбе", "Asia/Dushanbe"), ("Дубай", "Asia/Dubai"), ("Стамбул", "Europe/Istanbul"), ("Берлин", "Europe/Berlin"), ("Лондон", "Europe/London"), ("Нью-Йорк", "America/New_York"), ("Пекин", "Asia/Shanghai"), ("Токио", "Asia/Tokyo")]
+    private let cities: [(LocalizedStringKey, String)] = [("Москва", "Europe/Moscow"), ("Ташкент", "Asia/Tashkent"), ("Душанбе", "Asia/Dushanbe"), ("Дубай", "Asia/Dubai"), ("Стамбул", "Europe/Istanbul"), ("Берлин", "Europe/Berlin"), ("Лондон", "Europe/London"), ("Нью-Йорк", "America/New_York"), ("Пекин", "Asia/Shanghai"), ("Токио", "Asia/Tokyo")]
     var body: some View {
         TimelineView(.everyMinute) { c in
             Grid(alignment: .leading, horizontalSpacing: 40, verticalSpacing: 8) {
-                ForEach(cities, id: \.0) { city in
+                ForEach(cities, id: \.1) { city in
                     GridRow {
                         Text(city.0)
                         Text(c.date, format: Date.FormatStyle(timeZone: TimeZone(identifier: city.1)!).weekday(.abbreviated).hour().minute()).monospacedDigit().foregroundStyle(.secondary)
@@ -275,7 +275,7 @@ private struct SearchPanel: View {
     @State private var groups: [[ToolBox.Found]] = []
 
     var body: some View {
-        Button(folder.map { "Папка: \($0.lastPathComponent)" } ?? "Выбрать папку…") { picking = true }
+        Button(folder.map { "Папка: \($0.lastPathComponent)" } as LocalizedStringKey? ?? "Выбрать папку…") { picking = true }
             .disabled(searching)
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { if case .success(let url) = $0 { folder = url; search(url) } }
         if searching { ProgressView() }

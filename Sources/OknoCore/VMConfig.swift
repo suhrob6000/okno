@@ -12,22 +12,6 @@ public enum ViewMode: String, Codable, CaseIterable, Sendable { case window, ful
 /// Что делать с Windows, когда закрывают её окно.
 public enum CloseAction: String, Codable, CaseIterable, Sendable { case keep, pause, shutdown }
 
-public enum Profile: String, Codable, CaseIterable, Sendable {
-    case eco, balanced, performance, custom
-
-    /// Ядра и память в ГБ для этого Mac.
-    public func resources(performanceCores: Int, totalCores: Int, hostMemoryGB: Int) -> (cpus: Int, memoryGB: Int)? {
-        // 8 — предел контроллера прерываний GICv2 в QEMU.
-        func cores(_ n: Int) -> Int { min(8, max(2, n)) }
-        switch self {
-        case .eco: return (2, 4)
-        case .balanced: return (cores(performanceCores), max(4, hostMemoryGB * 3 / 8))
-        case .performance: return (cores(totalCores - 2), max(4, hostMemoryGB / 2))
-        case .custom: return nil
-        }
-    }
-}
-
 public struct PortForward: Codable, Hashable, Identifiable, Sendable {
     public var id = UUID()
     public var host: Int
@@ -78,6 +62,14 @@ public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
     public var sound = true
     public var microphone = false
     public var clipboard = true
+    public var clipboardFlow: ClipboardMode?
+    /// Направление общего буфера; clipboard = false остаётся выключателем и для прежних версий.
+    public var clipboardMode: ClipboardMode {
+        get { clipboard ? clipboardFlow ?? .both : .off }
+        set { clipboard = newValue != .off; if newValue != .off { clipboardFlow = newValue } }
+    }
+    /// Чем открывать документы Windows: группа и «auto», «windows», «mac» или путь к программе Mac.
+    public var openers: [String: String]?
     public var commandIsControl = true
     public var retina = false
     public var showTaskbar = false
@@ -97,6 +89,31 @@ public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
     public var volumes: Bool?
     public var quietPrint: Bool?
     public var launchers: [Launcher]?
+    public var themeSync: Bool?
+    public var layoutSync: Bool?
+    public var layoutApps: Bool?
+    public var dockIcons: Bool?
+    /// В Coherence у каждой открытой программы Windows свой значок в Dock и ⌘Tab.
+    public var showsDockIcons: Bool { get { dockIcons ?? false } set { dockIcons = newValue } }
+    /// Светлая и тёмная тема Windows, как на Mac.
+    public var followsTheme: Bool { get { themeSync ?? true } set { themeSync = newValue } }
+    /// Язык ввода у Mac и Windows общий.
+    public var followsLayout: Bool { get { layoutSync ?? true } set { layoutSync = newValue } }
+    /// Каждая программа Windows помнит свою раскладку.
+    public var layoutPerApp: Bool { get { layoutApps ?? false } set { layoutApps = newValue } }
+    /// nil у машин прежних версий: тогда была только Windows.
+    public var guest: GuestSystem?
+    public var system: GuestSystem { get { guest ?? .windows } set { guest = newValue } }
+    public var isWindows: Bool { system.isWindows }
+    /// Образ ещё качается: код языка для Windows, пустая строка для Linux.
+    public var download: String?
+    /// Программы, которые открывали последними, для центра управления.
+    public var recentApps: [Launcher]?
+    public var recent: [Launcher] { get { recentApps ?? [] } set { recentApps = newValue } }
+    /// Редакция Windows, которую поставит установщик; nil — спросит сам.
+    public var edition: WindowsEdition?
+    /// Загрузку остановил человек: сама она больше не начнётся.
+    public var downloadStopped: Bool?
     /// Имя местной учётной записи Windows; пустое — вход настраивает сам мастер Windows.
     public var account: String?
     /// Windows не принимает эти знаки в имени и имена длиннее 20 знаков.
@@ -187,6 +204,7 @@ public struct VMPaths: Sendable {
     public var display: URL { temporary("vnc") }
     public var shares: URL { temporary("smb") }
     public var network: URL { temporary("net") }
+    public var guestAgent: URL { temporary("qga") }
     public var answerVersion: URL { folder.appendingPathComponent("answer.version") }
     private func temporary(_ kind: String) -> URL {
         URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("okno-\(id.uuidString.prefix(8)).\(kind)")

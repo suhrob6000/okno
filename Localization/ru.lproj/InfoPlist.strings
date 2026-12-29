@@ -1,0 +1,8 @@
+/* В Info.plist эти тексты английские. */
+"NSDesktopFolderUsageDescription" = "Чтобы открыть папку «Рабочий стол» в Windows.";
+"NSDocumentsFolderUsageDescription" = "Чтобы открыть папку «Документы» в Windows.";
+"NSDownloadsFolderUsageDescription" = "Чтобы открыть папку «Загрузки» в Windows.";
+"NSMicrophoneUsageDescription" = "Микрофон для виртуальной машины.";
+"NSRemovableVolumesUsageDescription" = "Чтобы показать флешки в Windows.";
+"NSFaceIDUsageDescription" = "Чтобы открыть защищённую Windows.";
+"Windows Program" = "Программа Windows";

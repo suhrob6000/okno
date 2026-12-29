@@ -27,10 +27,11 @@ public enum Bridge {
         repeat with i from 1 to 5
         set c to c & quoted form of (item i of argv) & " "
         end repeat
-        do shell script c & "> /dev/null 2>&1 &" with prompt "Okno подключает Windows к вашей сети как отдельный компьютер." with administrator privileges
+        do shell script c & "> /dev/null 2>&1 &" with prompt (item 6 of argv) with administrator privileges
         end run
         """
-        try Shell.run("/usr/bin/osascript", ["-e", script, helper, interface, socket, "\(getuid())", "\(getgid())"])
+        try Shell.run("/usr/bin/osascript", ["-e", script, helper, interface, socket, "\(getuid())", "\(getgid())",
+                                               String(localized: "Okno подключает Windows к вашей сети как отдельный компьютер.")])
         for _ in 0..<50 {
             if FileManager.default.fileExists(atPath: socket) { return }
             Thread.sleep(forTimeInterval: 0.1)

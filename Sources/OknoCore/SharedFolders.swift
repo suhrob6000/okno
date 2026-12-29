@@ -22,8 +22,8 @@ public struct SharedFolder: Codable, Hashable, Identifiable, Sendable {
 /// через его стандартный ввод, поэтому на Mac не открывается ни одного порта.
 /// Пароль новый при каждом запуске машины.
 public struct SharedFolderServer: Sendable {
-    public static let smbd = "/opt/homebrew/sbin/samba-dot-org-smbd"
-    static let pdbedit = "/opt/homebrew/bin/pdbedit"
+    static var smbd: String? { Tools.path("smbd") }
+    static var pdbedit: String? { Tools.path("pdbedit") }
     /// Имя, под которым Windows видит Mac (строка в hosts гостя), и адрес во внутренней сети QEMU.
     public static let host = "Mac", address = "10.0.2.4", root = "Home"
     /// Скрытая папка для буфера обмена и документов, которые открываются на Mac.
@@ -31,20 +31,23 @@ public struct SharedFolderServer: Sendable {
 
     public let user = NSUserName()
     public let password: String
+    private let smbd: String
     let folder: URL
     let folders: [SharedFolder]
     public var exchange: URL { folder.appendingPathComponent("exchange") }
 
     public static var isAvailable: Bool {
-        [smbd, pdbedit].allSatisfy(FileManager.default.isExecutableFile(atPath:))
+        smbd != nil && pdbedit != nil
     }
 
     /// Команда для guestfwd; кавычки разбирает libslirp.
     public var command: String {
-        "'\(Self.smbd)' -l '\(folder.path)' -s '\(folder.path)/smb.conf'"
+        "'\(smbd)' -l '\(folder.path)' -s '\(folder.path)/smb.conf'"
     }
 
     public init(folders: [SharedFolder], folder: URL) throws {
+        guard let smbd = Self.smbd, let pdbedit = Self.pdbedit else { throw OknoError("В этой копии Okno нет Samba. Скачайте Okno заново.") }
+        self.smbd = smbd
         self.folder = folder
         password = (0..<4).map { _ in String(UInt64.random(in: .min ... .max), radix: 36) }.joined()
         let fm = FileManager.default
@@ -66,7 +69,7 @@ public struct SharedFolderServer: Sendable {
         try Self.config(folders: unique, folder: folder.path, user: user)
             .write(to: folder.appendingPathComponent("smb.conf"), atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
-        try Shell.run(Self.pdbedit, ["-s", folder.path + "/smb.conf", "-a", "-t", "-u", user],
+        try Shell.run(pdbedit, ["-s", folder.path + "/smb.conf", "-a", "-t", "-u", user],
                       input: "\(password)\n\(password)\n")
     }
 

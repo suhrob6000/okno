@@ -115,6 +115,8 @@ final class DisplayView: NSView {
     /// Одно окно Windows в пикселях её экрана: outer — что занимает вид, rect — видимая часть; nil — весь экран.
     struct Crop: Equatable { var outer: CGRect, rect: CGRect, rounded: Bool }
     var crop: Crop?
+    /// Как выглядело окно, пока его не закрыли, и чем оно закрыто сейчас.
+    var still: MTLTexture?, covers: [CGRect] = []
     /// Точка Windows под точкой экрана Mac. В Coherence окно едет под указателем, поэтому считаем от экрана, а не от окна.
     var locate: ((NSPoint) -> CGPoint?)?
     /// Попадает ли точка экрана Mac в какое-нибудь окно Windows.
@@ -130,6 +132,7 @@ final class DisplayView: NSView {
     private let pipeline: MTLRenderPipelineState
     private var buttons: UInt8 = 0
     private var pressed: [UInt16: UInt32] = [:]
+    private static var capsLock = false
     private var scrollRest = CGPoint.zero
     private(set) var cursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
     var isDragging: Bool { buttons != 0 }
@@ -143,12 +146,12 @@ final class DisplayView: NSView {
     #include <metal_stdlib>
     using namespace metal;
     struct V { float4 position [[position]]; float2 uv; };
-    struct U { float2 origin; float2 size; float2 guest; float2 from; float2 area; float4 rect; float radius; int masked; };
+    struct U { float2 origin; float2 size; float2 guest; float2 from; float2 area; float4 rect; float radius; int masked; int covers; };
     vertex V vert(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {
         float2 p = float2(i & 1, i >> 1);
         V o; o.uv = (u.from + p * u.area) / u.guest; o.position = float4(u.origin + p * u.size, 0, 1); return o;
     }
-    fragment float4 frag(V in [[stage_in]], constant U &u [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    fragment float4 frag(V in [[stage_in]], constant U &u [[buffer(0)]], constant float4 *cover [[buffer(1)]], texture2d<float> t [[texture(0)]], texture2d<float> still [[texture(1)]]) {
         constexpr sampler s(filter::linear);
         float a = 1;
         if (u.masked) {
@@ -157,13 +160,16 @@ final class DisplayView: NSView {
             float2 q = abs(p - u.rect.xy - half_) - half_ + r;
             a = clamp(.5 - (length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r), 0.0, 1.0);
             if (any(p < 0) || any(p > u.guest)) a = 0;   // часть окна за краем экрана Windows
+            // Закрытую другим окном часть берём из памяти.
+            for (int i = 0; i < u.covers; i++)
+                if (all(p >= cover[i].xy) && all(p < cover[i].xy + cover[i].zw)) return float4(still.sample(s, (p - u.rect.xy) / u.rect.zw).rgb * a, a);
         }
         return float4(t.sample(s, in.uv).rgb * a, a);
     }
     """
     private struct Uniforms {
         var origin: SIMD2<Float>, size: SIMD2<Float>, guest: SIMD2<Float>, from: SIMD2<Float>, area: SIMD2<Float>
-        var rect: SIMD4<Float>, radius: Float, masked: Int32
+        var rect: SIMD4<Float>, radius: Float, masked: Int32, covers: Int32 = 0
     }
 
     init(framebuffer: Framebuffer, single: Bool = false) throws {
@@ -253,21 +259,7 @@ final class DisplayView: NSView {
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: crop == nil ? 1 : 0)
-        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
-        let r = contentRect, whole = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
-        let outer = crop?.outer ?? whole, rect = crop?.rect ?? whole
-        func pair(_ x: CGFloat, _ y: CGFloat) -> SIMD2<Float> { [Float(x), Float(y)] }
-        var u = Uniforms(origin: pair(r.minX / bounds.width * 2 - 1, 1 - r.minY / bounds.height * 2),
-                         size: pair(r.width / bounds.width * 2, -r.height / bounds.height * 2),
-                         guest: pair(whole.width, whole.height), from: pair(outer.minX, outer.minY), area: pair(outer.width, outer.height),
-                         rect: [Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height)],
-                         radius: crop?.rounded == true ? Float(8 * scale) : 0, masked: crop == nil ? 0 : 1)
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-        encoder.setFragmentTexture(texture, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        encoder.endEncoding()
+        guard encode(texture, pass, buffer) else { return }
         if now {
             buffer.commit()
             buffer.waitUntilScheduled()
@@ -276,6 +268,49 @@ final class DisplayView: NSView {
             buffer.present(drawable)
             buffer.commit()
         }
+    }
+
+    private func encode(_ texture: MTLTexture, _ pass: MTLRenderPassDescriptor, _ buffer: MTLCommandBuffer) -> Bool {
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        let r = contentRect, whole = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
+        let outer = crop?.outer ?? whole, rect = crop?.rect ?? whole
+        func pair(_ x: CGFloat, _ y: CGFloat) -> SIMD2<Float> { [Float(x), Float(y)] }
+        var u = Uniforms(origin: pair(r.minX / bounds.width * 2 - 1, 1 - r.minY / bounds.height * 2),
+                         size: pair(r.width / bounds.width * 2, -r.height / bounds.height * 2),
+                         guest: pair(whole.width, whole.height), from: pair(outer.minX, outer.minY), area: pair(outer.width, outer.height),
+                         rect: [Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height)],
+                         radius: crop?.rounded == true ? Float(8 * scale) : 0, masked: crop == nil ? 0 : 1)
+        var hidden: [SIMD4<Float>] = still == nil ? [] : covers.prefix(32).map { [Float($0.minX), Float($0.minY), Float($0.width), Float($0.height)] }
+        u.covers = Int32(hidden.count)
+        if hidden.isEmpty { hidden = [.zero] }
+        encoder.setFragmentBytes(hidden, length: hidden.count * MemoryLayout<SIMD4<Float>>.stride, index: 1)
+        encoder.setFragmentTexture(still ?? texture, index: 1)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+        return true
+    }
+
+    /// Только для проверок: то, что вид показывает сейчас.
+    func snapshot() -> CGImage? {
+        guard let source = framebuffer.texture, bounds.width >= 1, let buffer = queue.makeCommandBuffer() else { return nil }
+        let w = Int(bounds.width), h = Int(bounds.height)
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        d.usage = .renderTarget
+        guard let target = source.device.makeTexture(descriptor: d) else { return nil }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        guard encode(source, pass, buffer) else { return nil }
+        buffer.commit()
+        buffer.waitUntilCompleted()
+        var data = Data(count: w * h * 4)
+        data.withUnsafeMutableBytes { target.getBytes($0.baseAddress!, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0) }
+        return Framebuffer.image(data, w, h, alpha: .premultipliedFirst)
     }
 
     // MARK: Мышь
@@ -368,11 +403,11 @@ final class DisplayView: NSView {
         used()
         guard let code = code(e.keyCode) else { return }
         pressed[e.keyCode] = code
-        client?.key(code, down: true)
+        press(code, down: true)
     }
     override func keyUp(with e: NSEvent) {
         guard let code = pressed.removeValue(forKey: e.keyCode) else { return }
-        client?.key(code, down: false)
+        press(code, down: false)
     }
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard window?.firstResponder === self, e.type == .keyDown, e.modifierFlags.contains(.command) else { return false }
@@ -381,14 +416,19 @@ final class DisplayView: NSView {
         used()
         guard let code = code(e.keyCode) else { return false }
         // macOS не присылает keyUp при зажатой ⌘, поэтому отпускаем сразу.
-        client?.key(code, down: true)
-        client?.key(code, down: false)
+        press(code, down: true)
+        press(code, down: false)
         return true
     }
     override func flagsChanged(with e: NSEvent) {
         guard let code = code(e.keyCode) else { return }
-        if e.keyCode == 57 { client?.key(code, down: true); client?.key(code, down: false); return }
-        if let old = pressed.removeValue(forKey: e.keyCode) { client?.key(old, down: false); return }
+        if e.keyCode == 57 {
+            // Клавиша может переключать язык ввода Mac: тогда Caps Lock не включается, и Windows о ней знать не нужно.
+            let on = e.modifierFlags.contains(.capsLock)
+            if on != Self.capsLock { Self.capsLock = on; press(code, down: true); press(code, down: false) }
+            return
+        }
+        if let old = pressed.removeValue(forKey: e.keyCode) { press(old, down: false); return }
         // Отпускание могло случиться, пока окно было неактивно: нажатие засчитываем только с флагом.
         let flag: NSEvent.ModifierFlags = switch e.keyCode {
         case 54, 55: .command
@@ -398,10 +438,14 @@ final class DisplayView: NSView {
         }
         guard e.modifierFlags.contains(flag) else { return }
         pressed[e.keyCode] = code
-        client?.key(code, down: true)
+        press(code, down: true)
+    }
+    private func press(_ code: UInt32, down: Bool) {
+        guard let client else { return }
+        KeyGate.shared.pass { client.key(code, down: down) }
     }
     func releaseKeys() {
-        pressed.values.forEach { client?.key($0, down: false) }
+        pressed.values.forEach { press($0, down: false) }
         pressed.removeAll()
         buttons = 0
     }
@@ -413,5 +457,27 @@ final class DisplayView: NSView {
         let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         dropFiles(urls)
         return !urls.isEmpty
+    }
+}
+
+/// Придерживает нажатия, пока Windows меняет раскладку: иначе первая буква попала бы в прежний язык.
+@MainActor
+final class KeyGate {
+    static let shared = KeyGate()
+    private var waiting: [() -> Void] = [], closed = false, turn = 0
+
+    func pass(_ key: @escaping () -> Void) { if closed { waiting.append(key) } else { key() } }
+    /// Дольше четверти секунды не ждём: программа могла не принять смену языка.
+    func close() {
+        closed = true
+        turn += 1
+        let mine = turn
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in if self?.turn == mine { self?.open() } }
+    }
+    func open() {
+        closed = false
+        let keys = waiting
+        waiting = []
+        keys.forEach { $0() }
     }
 }

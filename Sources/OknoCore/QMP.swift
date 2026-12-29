@@ -44,7 +44,7 @@ public enum QMP {
                 let reply = try readObject()
                 if let result = reply["return"] { return result }
                 if let error = reply["error"] as? [String: Any] {
-                    throw OknoError(error["desc"] as? String ?? "Ошибка QMP")
+                    throw OknoError(error["desc"] as? String ?? String(localized: "Ошибка QMP"))
                 }
             }
         }

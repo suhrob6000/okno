@@ -1,4 +1,4 @@
-// Рисует фон окна установщика: стрелка из стёкол Okno ведёт к папке «Программы».
+// Рисует фон окна установщика на двух языках: стрелка из стёкол Okno ведёт к папке «Программы».
 // swift background.swift <папка> — кладёт туда background.tiff (обычный и Retina).
 import AppKit
 let W: CGFloat = 720, H: CGFloat = 460
@@ -23,14 +23,22 @@ func draw() {
         color(255, 255, 255, 0.35 + 0.13 * CGFloat(column)).setFill()
         NSBezierPath(roundedRect: NSRect(x: left + CGFloat(column) * step, y: middle - side / 2 + CGFloat(row) * step, width: side, height: side), xRadius: 3.5, yRadius: 3.5).fill()
     }
-    text("Перетащите Okno в «Программы»", 0, 34, W, 24, .semibold, .white, .center)
+    // Два языка: установщик один для всех.
+    text("Перетащите Okno в «Программы»", 0, 26, W, 22, .semibold, .white, .center)
+    text("Drag Okno to Applications", 0, 56, W, 15, .medium, color(255, 255, 255, 0.85), .center)
     // Первый запуск: программа без проверки Apple.
     color(8, 42, 82).setFill(); NSRect(x: 0, y: 326, width: W, height: H - 326).fill()
-    text("При первом запуске macOS попросит подтверждение", 40, 344, W - 80, 13, .semibold, .white)
-    for (i, s) in ["Откройте Okno и нажмите\n«Готово»", "Системные настройки →\nКонфиденциальность\nи безопасность", "Внизу страницы нажмите\n«Всё равно открыть»"].enumerated() {
-        let x = 40 + CGFloat(i) * 220
-        text("\(i + 1)", x, 374, 20, 22, .bold, color(110, 205, 236))
-        text(s, x + 24, 376, 190, 13, .regular, color(214, 232, 244))
+    color(255, 255, 255, 0.14).setFill(); NSRect(x: W / 2, y: 344, width: 1, height: H - 326 - 36).fill()
+    for (i, column) in [("Первый запуск", ["Откройте Okno и нажмите «Готово»", "Системные настройки →\nКонфиденциальность и безопасность", "Внизу нажмите «Всё равно открыть»"]),
+                        ("First launch", ["Open Okno and click Done", "System Settings →\nPrivacy & Security", "Scroll down and click Open Anyway"])].enumerated() {
+        let x = 40 + CGFloat(i) * (W / 2)
+        text(column.0, x, 340, 290, 13, .semibold, .white)
+        var y: CGFloat = 362
+        for (n, step) in column.1.enumerated() {
+            text("\(n + 1)", x, y, 16, 12, .bold, color(110, 205, 236))
+            text(step, x + 18, y, 280, 12, .regular, color(214, 232, 244))
+            y += step.contains("\n") ? 36 : 20
+        }
     }
 }
 let out = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? ".")

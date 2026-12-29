@@ -23,10 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard Self.store?.hasRunning == true else { return .terminateNow }
+        guard let store = Self.store, store.hasRunning || store.isBusy else { Self.store?.cancelLoading(); return .terminateNow }
         let alert = NSAlert()
-        alert.messageText = "Есть работающие машины"
-        alert.informativeText = "Сначала завершите работу Windows, иначе можно потерять данные."
+        alert.messageText = store.hasRunning ? String(localized: "Есть работающие машины") : store.busy ?? String(localized: "Машина запускается")
+        alert.informativeText = store.hasRunning ? String(localized: "Сначала завершите их работу, иначе можно потерять данные.") : String(localized: "Дождитесь окончания, иначе файлы машины могут повредиться.")
         alert.runModal()
         return .terminateCancel
     }
@@ -37,6 +37,7 @@ struct OknoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var store = Store()
     @StateObject private var tools = ToolBox()
+    @AppStorage("menuBar") private var menuBar = true
 
     var body: some Scene {
         Window("Okno", id: "main") {
@@ -48,30 +49,21 @@ struct OknoApp: App {
                     guard AppDelegate.store == nil else { return }
                     AppDelegate.store = store
                     store.startAutomatic()
+                    Updater.shared.start()
                 }
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                UpdateCommands()
+                Toggle("Показывать Okno в строке меню", isOn: $menuBar)
+                Button("Удалить скачанные образы…") { store.removeImages() }
+            }
+            CommandGroup(after: .help) { Button("Собрать отчёт о работе…") { store.saveReport() } }
             CommandMenu("Машина") { ModeCommands(store: store) }
         }
         // Из Coherence главного окна не видно, поэтому управление есть и в строке меню.
-        MenuBarExtra("Okno", systemImage: "macwindow.on.rectangle") {
-            ForEach(store.vms.filter { store.sessions[$0.id] != nil }) { vm in
-                if let session = store.sessions[vm.id] { SessionMenu(store: store, vm: vm, session: session) }
-            }
-            ForEach(store.vms.filter { store.sessions[$0.id] == nil }) { vm in Button("Запустить «\(vm.name)»") { store.start(vm) } }
-            Divider()
-            Menu("Инструменты") {
-                ForEach(ToolBox.all) { tool in
-                    switch tool.kind {
-                    case .action: Button(tool.name, systemImage: tool.icon) { tools.run(tool) }
-                    case .toggle(let key): Toggle(tool.name, isOn: Binding(get: { tools[keyPath: key] }, set: { tools[keyPath: key] = $0 }))
-                    default: EmptyView()
-                    }
-                }
-            }
-            Divider()
-            Button("Завершить Okno") { NSApp.terminate(nil) }
-        }
+        MenuBarExtra("Okno", systemImage: "macwindow.on.rectangle", isInserted: $menuBar) { ControlCenter(store: store, tools: tools) }
+            .menuBarExtraStyle(.window)
     }
 }
 
@@ -91,27 +83,5 @@ private struct ModeCommands: View {
             .keyboardShortcut("f", modifiers: [.control, .command]).disabled(store.sessions.isEmpty)
         Button("Картинка в картинке вкл./выкл.") { toggle(.picture) }
             .keyboardShortcut("p", modifiers: [.control, .command]).disabled(store.sessions.isEmpty)
-    }
-}
-
-private struct SessionMenu: View {
-    let store: Store
-    let vm: VMConfig
-    @ObservedObject var session: Session
-
-    var body: some View {
-        Section(vm.name) {
-            ForEach(ViewMode.allCases, id: \.self) { mode in
-                Button((session.mode == mode ? "✓ " : "") + mode.title) { store.setMode(mode, vm) }
-                    .disabled(mode == .coherence && !session.agentConnected)
-            }
-            if !session.apps.isEmpty {
-                Menu("Программы Windows") { ForEach(session.apps) { app in Button(app.name) { store.launch(app, vm) } } }
-            }
-            if store.state(vm) == .paused { Button("Продолжить") { store.resume(vm) } }
-            else { Button("Пауза") { store.pause(vm) } }
-            Button("Снимок Windows") { store.screenshot(vm) }
-            Button("Завершить работу Windows") { store.shutdown(vm) }
-        }
     }
 }

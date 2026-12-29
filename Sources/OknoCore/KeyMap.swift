@@ -1,3 +1,8 @@
+/// Язык раскладки: у Mac он записан как zh-Hans или ru, Windows сравнивает двухбуквенный код.
+public enum KeyboardLanguage {
+    public static func short(_ id: String) -> String { String(id.prefix { $0 != "-" && $0 != "_" }).lowercased() }
+}
+
 /// Код клавиши macOS → скан-код набора 1 (бит 0x80 у расширенных).
 public enum KeyMap {
     public static let leftControl: UInt32 = 0x1d, windows: UInt32 = 0xdb

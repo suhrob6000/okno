@@ -178,6 +178,9 @@ final class SharedFolderTests: XCTestCase {
         try "привет".write(to: open.appendingPathComponent("файл.txt"), atomically: true, encoding: .utf8)
         let server = try SharedFolderServer(folders: [share(open.path), share(locked.path, readOnly: true)],
                                             folder: base.appendingPathComponent("srv"))
+        if let tools = ProcessInfo.processInfo.environment["OKNO_TOOLS"] {
+            XCTAssertTrue(server.command.hasPrefix("'\(tools)/bin/smbd'"), server.command)
+        }
         let inetd = Process(), portPipe = Pipe()
         inetd.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         inetd.arguments = [URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().path + "/inetd.py", server.command]
@@ -199,6 +202,16 @@ final class SharedFolderTests: XCTestCase {
         let list = try client("Общая папка", "ls; mkdir new")
         XCTAssertTrue(list.1.contains("файл.txt"), list.1)
         XCTAssertTrue(fm.fileExists(atPath: open.appendingPathComponent("new").path), list.1)
+        // Чтение и запись содержимого; ссылка наружу из общей папки не открывается.
+        let secret = base.appendingPathComponent("secret.txt"), copy = base.appendingPathComponent("copy.txt")
+        try "секрет".write(to: secret, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: open.appendingPathComponent("link.txt"), withDestinationURL: secret)
+        _ = try client("Общая папка", "get файл.txt \(copy.path); put \(secret.path) new/written.txt")
+        XCTAssertEqual(try? String(contentsOf: copy, encoding: .utf8), "привет")
+        XCTAssertEqual(try? String(contentsOf: open.appendingPathComponent("new/written.txt"), encoding: .utf8), "секрет")
+        try? fm.removeItem(at: copy)
+        _ = try client("Общая папка", "get link.txt \(copy.path)")
+        XCTAssertNotEqual(try? String(contentsOf: copy, encoding: .utf8), "секрет")
         let root = try client("Home", "ls")
         XCTAssertTrue(root.1.contains("Общая папка"), root.1)
         XCTAssertFalse(root.1.contains("locked"), root.1)
@@ -262,7 +275,7 @@ final class SharedFolderTests: XCTestCase {
     }
 
     func testImportsForeignDiskAndGrowsIt() throws {
-        let qemu = try XCTUnwrap(QEMU.locate())
+        guard let qemu = QEMU.locate() else { throw XCTSkip("Нет движка QEMU") }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let machine = folder.appendingPathComponent("Win.pvm/harddisk.hdd")

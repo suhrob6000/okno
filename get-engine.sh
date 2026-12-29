@@ -60,3 +60,4 @@ unzip -qoj "$cache/viogpu3d-$gpu.zip" 'drivers/viogpu3d/*' -d "$out/driver"
 rm -rf Engine/3d
 mv "$out" Engine/3d
 echo "Движок готов: $PWD/Engine/3d"
+[ -d Engine/tools ] || sh build-tools.sh

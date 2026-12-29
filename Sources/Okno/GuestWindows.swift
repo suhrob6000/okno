@@ -13,10 +13,12 @@ final class GuestPanel: NSWindow {
 /// Coherence: каждому окну Windows — своё окно Mac с тенью, местом в Mission Control и сворачиванием в Dock.
 @MainActor
 final class GuestWindows: NSObject, NSWindowDelegate {
-    private final class Item {
+    @MainActor private final class Item {
         let panel: GuestPanel, view: DisplayView
         var info: GuestWindow
         var frame = NSRect.zero
+        let still = Still()
+        var asked = false
         init(_ panel: GuestPanel, _ view: DisplayView, _ info: GuestWindow) { self.panel = panel; self.view = view; self.info = info }
     }
     let screen: NSScreen
@@ -28,9 +30,40 @@ final class GuestWindows: NSObject, NSWindowDelegate {
     /// Окно закрылось под нажатой кнопкой: убираем, когда её отпустят, иначе Windows не узнает об отпускании.
     private var leaving: [Item] = []
     private var syncing = false
+    private var timer: Timer?, frames = 0
+    /// Пришёл новый кадр.
+    func newFrame() { frames += 1; views.forEach { $0.setNeedsRender() } }
 
     init(screen: NSScreen, k: @escaping () -> CGFloat, make: @escaping () -> DisplayView?, tell: @escaping ([String: Any]) -> Void) {
         (self.screen, self.k, self.make, self.tell) = (screen, k, make, tell)
+        super.init()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.keepStills() } }
+    }
+
+    private func keepStills() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for (id, item) in items where !item.info.popup && !item.info.minimized {
+            let view = item.view
+            if item.still.keep(item.info.rect, covers: view.covers, from: view.framebuffer, at: now, frame: frames) {
+                view.still = item.still.image
+                if !view.covers.isEmpty { view.setNeedsRender() }
+            }
+            // Окно открылось уже закрытым: просим Windows нарисовать его один раз.
+            if item.still.image == nil, !view.covers.isEmpty, !item.asked { item.asked = true; tell(["t": "shot", "id": id]) }
+        }
+    }
+    /// Только для проверок: каждое окно в свой файл.
+    func debugViews(in folder: URL) {
+        for (id, item) in items {
+            debugLog("view \(id) \(item.info.title) covers \(item.view.covers.count) still \(item.still.image != nil) minimized \(item.info.minimized)")
+            if let image = item.view.snapshot() { try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("view-\(id).png")) }
+        }
+    }
+    func shot(_ id: Int, _ picture: CGImage) {
+        guard let item = items[id], let source = item.view.framebuffer.texture else { return }
+        item.still.take(picture, for: item.info.rect, like: source, device: item.view.framebuffer.device)
+        item.view.still = item.still.image
+        item.view.setNeedsRender()
     }
 
     var isKey: Bool { items.values.contains { $0.panel.isKeyWindow } }
@@ -41,8 +74,18 @@ final class GuestWindows: NSObject, NSWindowDelegate {
         defer { syncing = false }
         let ids = Set(desktop.windows.map(\.id))
         for id in items.keys where !ids.contains(id) { remove(id) }
+        let covers = desktop.covers, moment = ProcessInfo.processInfo.systemUptime
         // Снизу вверх: новое окно встаёт над теми, что под ним.
-        for info in desktop.windows.reversed() { place(info, front: desktop.front == info.id) }
+        for info in desktop.windows.reversed() {
+            let over = covers[info.id] ?? []
+            if let item = items[info.id], !info.minimized, item.view.covers != over || item.info.rect != info.rect {
+                item.still.disturb(at: moment)
+                item.view.covers = over
+                item.view.setNeedsRender()
+            }
+            place(info, front: desktop.front == info.id)
+            if info.minimized == false { items[info.id]?.view.covers = over }
+        }
         // Порядок и активное окно трогаем, только если их сменила Windows: иначе запоздавшее
         // сообщение отменило бы щелчок, который человек только что сделал на Mac.
         let now = desktop.windows.filter { !$0.minimized }.map(\.id)
@@ -90,7 +133,12 @@ final class GuestWindows: NSObject, NSWindowDelegate {
         item.panel.focusable = !info.popup || front
         if item.panel.title != info.title { item.panel.title = info.title }
         if info.minimized {
-            if !old.minimized, !item.panel.isMiniaturized { item.panel.miniaturize(nil) }
+            if !old.minimized, !item.panel.isMiniaturized {
+                // На экране Windows окна уже нет: в Dock уходит его последний вид.
+                item.view.covers = [old.rect]
+                item.view.render(now: true)
+                item.panel.miniaturize(nil)
+            }
             return
         }
         if new || old.rect != info.rect || old.outer != info.outer || old.maximized != info.maximized { apply(info, to: item) }
@@ -136,6 +184,7 @@ final class GuestWindows: NSObject, NSWindowDelegate {
         item.panel.close()
     }
     func closeAll() {
+        timer?.invalidate()
         items.values.forEach(close)
         items = [:]
         sweep()
@@ -144,6 +193,15 @@ final class GuestWindows: NSObject, NSWindowDelegate {
     func show() {
         let top = order.first { items[$0].map { !$0.info.popup } ?? false }
         if let item = items[front] ?? top.flatMap({ items[$0] }) { item.panel.makeKeyAndOrderFront(nil) }
+    }
+    /// Показывает верхнее окно из названных.
+    func raise(_ ids: Set<Int>) {
+        guard let id = order.first(where: ids.contains) ?? items.keys.first(where: ids.contains), let item = items[id] else { return }
+        tell(["t": "activate", "id": id])
+        if item.info.minimized { item.panel.deminiaturize(nil) }
+        syncing = true
+        item.panel.makeKeyAndOrderFront(nil)
+        syncing = false
     }
     func contains(_ p: NSPoint) -> Bool {
         items.values.contains { !$0.info.minimized && GuestDesktop.place($0.info.rect, on: screen.frame, k: k()).contains(p) }
