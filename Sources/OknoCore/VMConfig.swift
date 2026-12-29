@@ -44,6 +44,15 @@ public enum Idle {
     }
 }
 
+/// Движок упал посреди работы: один раз запускаем машину снова сами.
+public enum Recovery {
+    /// ran — сколько машина проработала, sinceLast — сколько прошло с прошлого такого запуска.
+    /// Если она падает сразу или снова и снова, повторять бесполезно: пусть решает человек.
+    public static func shouldRestart(status: Int32, ran: TimeInterval, sinceLast: TimeInterval?) -> Bool {
+        status != 0 && ran >= 60 && (sinceLast ?? .infinity) >= 1800
+    }
+}
+
 public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
     public var id = UUID()
     public var name: String
@@ -127,6 +136,9 @@ public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
     public var screenScale: Int?
     /// В Coherence разрешение другое, поэтому и масштаб свой.
     public var coherenceScale: Int?
+    /// Coherence на всех мониторах Mac или только на одном.
+    public var allScreens: Bool?
+    public var usesAllScreens: Bool { get { allScreens ?? true } set { allScreens = newValue } }
     public static let scales = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500]
     /// Разрешение и масштаб для окна Windows; width и height — в точках Mac, k — точность экрана.
     public func guestScreen(width: Double, height: Double, k: Double, coherence: Bool) -> (width: Int, height: Int, scale: Int) {

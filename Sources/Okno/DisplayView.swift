@@ -69,6 +69,24 @@ final class Framebuffer: @unchecked Sendable {
         write(x, y, w, h, bytes)
     }
 
+    /// Только для проверок: где в строке кадра кончается сплошной цвет, начатый в точке x.
+    func edge(x: Int, y: Int, found: @escaping @Sendable (Int) -> Void) {
+        guard let texture, x >= 0, y >= 0, x < texture.width, y < texture.height, let buffer = queue.makeCommandBuffer(),
+              let bytes = device.makeBuffer(length: texture.width * 4, options: .storageModeShared), let encoder = buffer.makeBlitCommandEncoder() else { return }
+        let w = texture.width
+        encoder.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: y, z: 0), sourceSize: MTLSize(width: w, height: 1, depth: 1),
+                     to: bytes, destinationOffset: 0, destinationBytesPerRow: w * 4, destinationBytesPerImage: w * 4)
+        encoder.endEncoding()
+        nonisolated(unsafe) let row = bytes
+        buffer.addCompletedHandler { _ in
+            let p = row.contents().bindMemory(to: UInt32.self, capacity: w)
+            var end = x
+            while end < w, p[end] & 0xffffff == p[x] & 0xffffff { end += 1 }
+            found(end)
+        }
+        buffer.commit()
+    }
+
     /// Кадр читается через видеокарту: у текстуры, в которую она пишет, процессор видит мусор.
     func snapshot(maxWidth: Int = .max) -> CGImage? {
         guard let texture, let buffer = queue.makeCommandBuffer() else { return nil }
@@ -220,7 +238,7 @@ final class DisplayView: NSView {
         return CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
     }
 
-    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); render() }
+    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); if !held { render() } }
     override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); render() }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); render() }
 
@@ -244,6 +262,8 @@ final class DisplayView: NSView {
     func stop() { link?.invalidate(); link = nil }
 
     /// now — показать вместе с переменой размера и места окна.
+    /// Размер меняет Coherence и сразу после этого рисует сама: второй раз на то же изменение не рисуем.
+    var held = false
     func render(now: Bool = false) {
         guard let window, window.isVisible, !window.isMiniaturized, let layer = layer as? CAMetalLayer, let texture = framebuffer.texture,
               bounds.width > 0, bounds.height > 0 else { return }
@@ -264,6 +284,7 @@ final class DisplayView: NSView {
             buffer.commit()
             buffer.waitUntilScheduled()
             drawable.present()
+            needsRender = false
         } else {
             buffer.present(drawable)
             buffer.commit()

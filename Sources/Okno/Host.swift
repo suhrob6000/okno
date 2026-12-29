@@ -10,6 +10,12 @@ enum Host {
         return sysctlbyname("hw.perflevel0.physicalcpu", &value, &size, nil, 0) == 0 ? Int(value) : totalCores / 2
     }()
 
+    /// Доля памяти, которую macOS может отдать прямо сейчас.
+    static var freeMemoryPercent: Int {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        return sysctlbyname("kern.memorystatus_level", &value, &size, nil, 0) == 0 ? Int(value) : 100
+    }
     static let resources = HostResources(totalCores: totalCores, performanceCores: performanceCores, memoryGB: memoryGB)
     /// Профили прежних версий значили другое. Ядра и память машины не меняем, а название показываем честное.
     static func honest(_ vm: VMConfig) -> VMConfig {

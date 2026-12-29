@@ -18,10 +18,14 @@ final class GuestWindows: NSObject, NSWindowDelegate {
         var info: GuestWindow
         var frame = NSRect.zero
         let still = Still()
-        var asked = false
+        /// Когда просили Windows нарисовать закрытое окно и через сколько просить снова.
+        var asked: TimeInterval?, pause: TimeInterval = 10
+        func isStale(at now: TimeInterval) -> Bool {
+            !info.popup && !info.minimized && !view.covers.isEmpty && still.image != nil && now - (asked ?? 0) >= pause
+        }
         init(_ panel: GuestPanel, _ view: DisplayView, _ info: GuestWindow) { self.panel = panel; self.view = view; self.info = info }
     }
-    let screen: NSScreen
+    private(set) var area: CoherenceArea
     private let k: () -> CGFloat
     private let make: () -> DisplayView?
     private let tell: ([String: Any]) -> Void
@@ -32,12 +36,25 @@ final class GuestWindows: NSObject, NSWindowDelegate {
     private var syncing = false
     private var timer: Timer?, frames = 0
     /// Пришёл новый кадр.
-    func newFrame() { frames += 1; views.forEach { $0.setNeedsRender() } }
+    func newFrame() { frames += 1; views.forEach { $0.setNeedsRender() }; meter("frame") }
+    /// Только для проверок: расходятся ли край окна в кадре и край, по которому Okno его вырезает.
+    private static let metered = ProcessInfo.processInfo.environment["OKNO_EDGES"] != nil
+    private func meter(_ why: String) {
+        guard Self.metered, let item = items.values.first(where: { $0.info.title == "OKNO-EDGE" }) else { return }
+        let r = item.view.crop?.rect ?? item.info.rect, now = ProcessInfo.processInfo.systemUptime
+        item.view.framebuffer.edge(x: Int(r.minX) + 40, y: Int(r.minY) + 60) { debugLog("edge \(why) \(now) \(Int(r.maxX)) \($0)") }
+    }
 
-    init(screen: NSScreen, k: @escaping () -> CGFloat, make: @escaping () -> DisplayView?, tell: @escaping ([String: Any]) -> Void) {
-        (self.screen, self.k, self.make, self.tell) = (screen, k, make, tell)
+    init(area: CoherenceArea, k: @escaping () -> CGFloat, make: @escaping () -> DisplayView?, tell: @escaping ([String: Any]) -> Void) {
+        (self.area, self.k, self.make, self.tell) = (area, k, make, tell)
         super.init()
         timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.keepStills() } }
+    }
+
+    /// Подключили или отключили монитор, сдвинулся Dock.
+    func move(to new: CoherenceArea) {
+        area = new
+        for item in items.values { item.frame = .zero; apply(item.info, to: item) }
     }
 
     private func keepStills() {
@@ -49,8 +66,11 @@ final class GuestWindows: NSObject, NSWindowDelegate {
                 if !view.covers.isEmpty { view.setNeedsRender() }
             }
             // Окно открылось уже закрытым: просим Windows нарисовать его один раз.
-            if item.still.image == nil, !view.covers.isEmpty, !item.asked { item.asked = true; tell(["t": "shot", "id": id]) }
+            if item.still.image == nil, !view.covers.isEmpty, item.asked == nil { item.asked = now; tell(["t": "shot", "id": id]) }
         }
+        // Под другими окнами программа продолжает работать: изредка обновляем картинку, по одному окну за раз.
+        let stale = items.filter { $0.value.isStale(at: now) }.min { ($0.value.asked ?? 0) < ($1.value.asked ?? 0) }
+        if let stale { stale.value.asked = now; tell(["t": "shot", "id": stale.key, "again": true]) }
     }
     /// Только для проверок: каждое окно в свой файл.
     func debugViews(in folder: URL) {
@@ -59,8 +79,11 @@ final class GuestWindows: NSObject, NSWindowDelegate {
             if let image = item.view.snapshot() { try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("view-\(id).png")) }
         }
     }
-    func shot(_ id: Int, _ picture: CGImage) {
-        guard let item = items[id], let source = item.view.framebuffer.texture else { return }
+    /// took — сколько секунд Windows рисовала окно: медленные просим реже, чтобы не занимать процессор больше чем на пару процентов.
+    func shot(_ id: Int, _ picture: CGImage, took: TimeInterval) {
+        guard let item = items[id] else { return }
+        item.pause = max(10, took * 40)
+        guard let source = item.view.framebuffer.texture else { return }
         item.still.take(picture, for: item.info.rect, like: source, device: item.view.framebuffer.device)
         item.view.still = item.still.image
         item.view.setNeedsRender()
@@ -90,6 +113,7 @@ final class GuestWindows: NSObject, NSWindowDelegate {
         // сообщение отменило бы щелчок, который человек только что сделал на Mac.
         let now = desktop.windows.filter { !$0.minimized }.map(\.id)
         if now != order { order = now; arrange() }
+        meter("list")
         if desktop.front != front {
             front = desktop.front
             if NSApp.isActive, let item = items[front], !item.info.minimized, !item.panel.isKeyWindow { item.panel.makeKey() }
@@ -148,14 +172,16 @@ final class GuestWindows: NSObject, NSWindowDelegate {
 
     private func apply(_ info: GuestWindow, to item: Item) {
         guard !info.minimized || item.frame == .zero else { return }
-        let frame = info.minimized ? NSRect(x: screen.frame.midX, y: screen.frame.midY, width: 400, height: 300) : GuestDesktop.place(info.outer, on: screen.frame, k: k())
+        let frame = info.minimized ? NSRect(x: area.main.frame.midX, y: area.main.frame.midY, width: 400, height: 300) : GuestDesktop.place(info.outer, on: area.frame, k: k())
         let resized = frame.size != item.frame.size
         item.frame = frame
         item.view.crop = .init(outer: info.outer, rect: info.rect, rounded: !info.maximized)
         // Окно и его картинка сдвигаются вместе.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        item.view.held = true
         item.panel.setFrame(frame, display: false)
+        item.view.held = false
         item.view.render(now: true)
         CATransaction.commit()
         if resized { item.panel.invalidateShadow() }
@@ -204,7 +230,7 @@ final class GuestWindows: NSObject, NSWindowDelegate {
         syncing = false
     }
     func contains(_ p: NSPoint) -> Bool {
-        items.values.contains { !$0.info.minimized && GuestDesktop.place($0.info.rect, on: screen.frame, k: k()).contains(p) }
+        items.values.contains { !$0.info.minimized && GuestDesktop.place($0.info.rect, on: area.frame, k: k()).contains(p) }
     }
 
     private func id(_ n: Notification) -> Int? { items.first { $0.value.panel === n.object as? NSWindow }?.key }

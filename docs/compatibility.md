@@ -17,7 +17,7 @@ Mac: Mac mini M4, 16 GB, macOS 27.
 | --- | --- |
 | 1С:Предприятие | Работает, в том числе отдельным окном в Coherence / Works, including as a separate window in Coherence |
 | iiko | Работает, выгрузка в Excel открывается на Mac / Works, Excel exports open on the Mac |
-| Проводник Windows / File Explorer | Работает, но с 3D у нового окна могут пропасть надписи: откройте его заново или выключите 3D / Works, but with 3D a new window may lose some labels: open it again or turn 3D off |
+| Проводник Windows / File Explorer | Работает; с 3D изредка нет адресной строки и кнопок, откройте окно заново / Works; with 3D a window may rarely open without its address bar and buttons, open it again |
 
 Проверили другую программу? Напишите в Issues: название, версия, что работает и что нет. К сообщению о неполадке приложите отчёт: меню «Справка» → «Собрать отчёт о работе…». В нём нет имён, папок и документов, но перед отправкой его можно посмотреть.
 Tested something else? Open an issue with its name, version and what works or doesn't. For problems, attach a report from Help → Create Diagnostic Report… It contains no names, folders or documents, and you can read it before sending.

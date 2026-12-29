@@ -41,6 +41,14 @@ final class CenterTests: XCTestCase {
         XCTAssertTrue(huge.next(cpus: 8, memoryGB: 10, host: mini) == (8, 10))
     }
 
+    func testMemoryFitsWhatMacHasFree() {
+        XCTAssertEqual(mini.fit(6, freePercent: 70), 6)
+        XCTAssertEqual(mini.fit(8, freePercent: 45), 6)    // свободно 7 ГБ
+        XCTAssertEqual(mini.fit(8, freePercent: 5), 6)     // не меньше чем на два
+        XCTAssertEqual(mini.fit(5, freePercent: 0), 4)
+        XCTAssertEqual(mini.fit(4, freePercent: 0), 4)
+    }
+
     func testEditionAndPasswordInAnswerFile() throws {
         let doc = try XMLDocument(xmlString: AnswerFile.xml(hasDrivers: true, account: "Иван", password: "a<b>&\"1", edition: .pro))
         func values(_ path: String) throws -> [String?] { try doc.nodes(forXPath: path).map(\.stringValue) }

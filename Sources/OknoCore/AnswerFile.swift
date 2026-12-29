@@ -77,7 +77,7 @@ public enum AnswerFile {
     public static func refresh(for vm: VMConfig, paths: VMPaths, gpu: URL? = nil) throws {
         // «+»: драйверы на самом диске OKNO, раньше их брали с отдельного образа.
         let stamp = try !vm.isWindows ? LinuxTools.version() + LinuxTools.list(vm.shares)
-            : version(gpu) + " \(hasDrivers(vm)) \(vm.token)" + (vm.account.map { " " + $0 } ?? "") + (vm.installing && drivers != nil ? "+" : "")
+            : version(gpu) + " \(hasDrivers(vm)) \(vm.token) \(AgentServer.defaultPort)" + (vm.account.map { " " + $0 } ?? "") + (vm.installing && drivers != nil ? "+" : "")
                 + (vm.installing ? (vm.edition.map { " " + $0.rawValue } ?? "") + (SetupPassword.exists(paths) ? " key" : "") : "")
         let fm = FileManager.default
         if fm.fileExists(atPath: paths.answerISO.path),
@@ -112,7 +112,7 @@ public enum AnswerFile {
         if let gpu { hash.update(data: try Data(contentsOf: gpu.appendingPathComponent("viogpu3d.inf"))) }
         return hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
     }
-    private static let guestFiles = ["OknoAgent.cs", "Seamless.cs", "install.ps1"]
+    private static let guestFiles = ["OknoAgent.cs", "Seamless.cs", "Json.cs", "install.ps1", "printer.ps1"]
 
     public static func buildISO(at url: URL, hasDrivers: Bool, token: String, gpu: URL? = nil, account: String? = nil, password: String? = nil, edition: WindowsEdition? = nil, drivers: URL? = nil) throws {
         let fm = FileManager.default

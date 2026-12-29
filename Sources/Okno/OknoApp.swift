@@ -26,8 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let store = Self.store, store.hasRunning || store.isBusy else { Self.store?.cancelLoading(); return .terminateNow }
         let alert = NSAlert()
         alert.messageText = store.hasRunning ? String(localized: "Есть работающие машины") : store.busy ?? String(localized: "Машина запускается")
-        alert.informativeText = store.hasRunning ? String(localized: "Сначала завершите их работу, иначе можно потерять данные.") : String(localized: "Дождитесь окончания, иначе файлы машины могут повредиться.")
-        alert.runModal()
+        alert.informativeText = store.hasRunning ? String(localized: "Okno завершит их работу и закроется. Сначала сохраните документы, открытые в машинах.") : String(localized: "Дождитесь окончания, иначе файлы машины могут повредиться.")
+        guard store.hasRunning else { alert.runModal(); return .terminateCancel }
+        alert.addButton(withTitle: String(localized: "Завершить работу и выйти"))
+        alert.addButton(withTitle: String(localized: "Отмена"))
+        // Windows выключается сама и может спросить о несохранённом, поэтому Okno закроется, когда выключится последняя машина.
+        if alert.runModal() == .alertFirstButtonReturn { store.quitWhenOff() }
         return .terminateCancel
     }
 }
@@ -50,6 +54,7 @@ struct OknoApp: App {
                     AppDelegate.store = store
                     store.startAutomatic()
                     Updater.shared.start()
+                    HotKeys.shared.start(store)
                 }
         }
         .commands {
@@ -64,6 +69,7 @@ struct OknoApp: App {
         // Из Coherence главного окна не видно, поэтому управление есть и в строке меню.
         MenuBarExtra("Okno", systemImage: "macwindow.on.rectangle", isInserted: $menuBar) { ControlCenter(store: store, tools: tools) }
             .menuBarExtraStyle(.window)
+        Settings { HotKeysView(store: store).navigationTitle("Сочетания клавиш") }
     }
 }
 

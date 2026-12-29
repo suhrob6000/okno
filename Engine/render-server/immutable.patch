@@ -1,0 +1,138 @@
+diff --git a/src/meson.build b/src/meson.build
+index d79cf2b..1625bd2 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -117,6 +117,7 @@ neptune_sources = [
+    'neptune/npt_library.c',
+    'neptune/npt_profile.c',
+    'neptune/npt_overrides_d3d11_fence.c',
++   'neptune/npt_overrides_d3d11_immutable.c',
+    'neptune/npt_overrides_d3d11_query.c',
+    'neptune/npt_queue.c',
+    'neptune/npt_renderer.c',
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index eec0f73..291c3a5 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -147,6 +147,7 @@ npt_context_init_dispatch(struct npt_context *ctx)
+    d->idxgiresource1_dispatch_overrides = &npt_idxgiresource1_overrides;
+    d->id3d11device_dispatch_overrides = &npt_id3d11device_overrides;
+    d->id3d11device1_dispatch_overrides = &npt_id3d11device1_overrides;
++   d->id3d11device3_dispatch_overrides = &npt_id3d11device3_overrides;
+    d->id3d11device5_dispatch_overrides = &npt_id3d11device5_overrides;
+    d->id3d11fence_dispatch_overrides = &npt_id3d11fence_overrides;
+    d->id3d12device_dispatch_overrides = &npt_id3d12device_overrides;
+diff --git a/src/neptune/npt_overrides.h b/src/neptune/npt_overrides.h
+index 9f2809f..e6ea2e5 100644
+--- a/src/neptune/npt_overrides.h
++++ b/src/neptune/npt_overrides.h
+@@ -21,6 +21,30 @@ extern struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides;
+ extern struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides;
+ extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
+ 
++/* Creates of D3D11_USAGE_IMMUTABLE resources
++ * (npt_overrides_d3d11_immutable.c). */
++extern struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides;
++HRESULT
++npt_mutable_ID3D11Device_CreateBuffer(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateBuffer *args,
++   PFN_ID3D11Device_CreateBuffer original);
++HRESULT
++npt_mutable_ID3D11Device_CreateTexture1D(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture1D *args,
++   PFN_ID3D11Device_CreateTexture1D original);
++HRESULT
++npt_mutable_ID3D11Device_CreateTexture2D(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture2D *args,
++   PFN_ID3D11Device_CreateTexture2D original);
++HRESULT
++npt_mutable_ID3D11Device_CreateTexture3D(
++   struct npt_dispatch_context *ctx,
++   struct npt_command_ID3D11Device_CreateTexture3D *args,
++   PFN_ID3D11Device_CreateTexture3D original);
++
+ /* ID3D12Device: the shared-HANDLE rejections plus the FEATURE_LEVELS blob
+  * repack (npt_overrides_d3d12_device.c). */
+ extern struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides;
+diff --git a/src/neptune/npt_overrides_d3d11_immutable.c b/src/neptune/npt_overrides_d3d11_immutable.c
+new file mode 100644
+index 0000000..7aa912d
+--- /dev/null
++++ b/src/neptune/npt_overrides_d3d11_immutable.c
+@@ -0,0 +1,58 @@
++/*
++ * Copyright 2026 Okno contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * D3D11_USAGE_IMMUTABLE resources are created here as DEFAULT ones.
++ *
++ * The guest cannot marshal pInitialData, so it creates the resource empty
++ * and sends the contents right after as RESOURCE_UPDATE.  To the backend an
++ * IMMUTABLE resource never changes once created: DXMT leaves it out of its
++ * hazard tracking, no fence is put between that upload and the first read,
++ * and the GPU may run them in either order.  Direct2D copies a 1x1 white
++ * immutable texture into its glyph atlas this way; when the copy wins, the
++ * atlas keeps a transparent texel and every label multiplied by it is gone
++ * for the life of the process.
++ *
++ * The guest answers GetDesc from its own copy, so applications still see
++ * the usage they asked for.
++ */
++
++#include "npt_overrides.h"
++
++#include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_host_id3d11device.h"
++
++#define NPT_CREATE_MUTABLE(iface, method, desc_type, desc_arg, out)            \
++   HRESULT npt_mutable_##iface##_##method(                                     \
++      UNUSED struct npt_dispatch_context *ctx,                                 \
++      struct npt_command_##iface##_##method *args,                             \
++      PFN_##iface##_##method original)                                         \
++   {                                                                           \
++      desc_type desc;                                                          \
++      const desc_type *use = args->desc_arg;                                   \
++      if (use && use->Usage == D3D11_USAGE_IMMUTABLE && !args->pInitialData) { \
++         desc = *use;                                                          \
++         desc.Usage = D3D11_USAGE_DEFAULT;                                     \
++         use = &desc;                                                          \
++      }                                                                        \
++      args->ret = original(args->_self, use, args->pInitialData, args->out);   \
++      return args->ret;                                                        \
++   }
++
++NPT_CREATE_MUTABLE(ID3D11Device, CreateBuffer, D3D11_BUFFER_DESC, pDesc,
++                   ppBuffer)
++NPT_CREATE_MUTABLE(ID3D11Device, CreateTexture1D, D3D11_TEXTURE1D_DESC, pDesc,
++                   ppTexture1D)
++NPT_CREATE_MUTABLE(ID3D11Device, CreateTexture2D, D3D11_TEXTURE2D_DESC, pDesc,
++                   ppTexture2D)
++NPT_CREATE_MUTABLE(ID3D11Device, CreateTexture3D, D3D11_TEXTURE3D_DESC, pDesc,
++                   ppTexture3D)
++static NPT_CREATE_MUTABLE(ID3D11Device3, CreateTexture2D1,
++                          D3D11_TEXTURE2D_DESC1, pDesc1, ppTexture2D)
++static NPT_CREATE_MUTABLE(ID3D11Device3, CreateTexture3D1,
++                          D3D11_TEXTURE3D_DESC1, pDesc1, ppTexture3D)
++
++struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides = {
++   .CreateTexture2D1 = npt_mutable_ID3D11Device3_CreateTexture2D1,
++   .CreateTexture3D1 = npt_mutable_ID3D11Device3_CreateTexture3D1,
++};
+diff --git a/src/neptune/npt_overrides_shared_handle.c b/src/neptune/npt_overrides_shared_handle.c
+index e5999e1..c74a557 100644
+--- a/src/neptune/npt_overrides_shared_handle.c
++++ b/src/neptune/npt_overrides_shared_handle.c
+@@ -131,6 +131,10 @@ struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides = {
+ };
+ 
+ struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
++   .CreateBuffer = npt_mutable_ID3D11Device_CreateBuffer,
++   .CreateTexture1D = npt_mutable_ID3D11Device_CreateTexture1D,
++   .CreateTexture2D = npt_mutable_ID3D11Device_CreateTexture2D,
++   .CreateTexture3D = npt_mutable_ID3D11Device_CreateTexture3D,
+    .OpenSharedResource = reject_ID3D11Device_OpenSharedResource,
+ };
+ 

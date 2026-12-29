@@ -411,7 +411,6 @@
 "Общий буфер обмена: текст и картинки" = "Shared clipboard: text and images";
 "Okno спросит при запуске и каждый раз, когда вы снова открываете закрытое окно. Диск машины при этом не шифруется." = "Okno asks at startup and each time you reopen a closed window. The machine’s disk is not encrypted.";
 "Подключать установочный диск" = "Connect the installation disc";
-"Сначала завершите их работу, иначе можно потерять данные." = "Shut them down first, or you may lose data.";
 "Установить систему" = "Install a System";
 "Установить систему…" = "Install a System…";
 "Установите Windows, Ubuntu или Debian или перенесите готовую из другой программы." = "Install Windows, Ubuntu or Debian, or import a machine from another app.";
@@ -560,3 +559,18 @@
 "Значки открытых программ Windows в Dock и ⌘Tab" = "Show open Windows apps in the Dock and ⌘Tab";
 "Ждёт Windows" = "Waiting for Windows";
 "Занят другой программой" = "In use by another app";
+"Машина неожиданно остановилась" = "The machine stopped unexpectedly";
+"Okno запускает её снова. Несохранённые данные в программах могли пропасть." = "Okno is starting it again. Unsaved data in apps may be lost.";
+"Завершить работу и выйти" = "Shut Down and Quit";
+"Okno завершит их работу и закроется. Сначала сохраните документы, открытые в машинах." = "Okno will shut them down and quit. Save any documents open in the machines first.";
+"Показать или скрыть машину" = "Show or hide the machine";
+"Пауза и продолжение" = "Pause and resume";
+"Открыть «%@»" = "Open “%@”";
+"Закреплённая программа %lld" = "Pinned app %lld";
+"Сочетания работают из любой программы" = "Shortcuts work from any app";
+"Это сочетание занято macOS или другой программой" = "macOS or another app is using this shortcut";
+"Щёлкните по сочетанию и нажмите новое. Delete выключает его, Esc оставляет прежнее." = "Click a shortcut and press a new one. Delete turns it off, Esc keeps the old one.";
+"Вернуть стандартные" = "Restore Defaults";
+"Нажмите клавиши…" = "Press keys…";
+"Сочетания клавиш" = "Keyboard Shortcuts";
+"Coherence на всех мониторах" = "Coherence on all displays";

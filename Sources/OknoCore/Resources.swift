@@ -10,6 +10,12 @@ public struct HostResources: Sendable {
     public var maxCores: Int { min(8, max(2, totalCores - 2)) }
     /// Mac с 16 ГБ отдаёт машине не больше 10.
     public var maxMemory: Int { max(4, memoryGB * 5 / 8) }
+    /// Память на этот запуск, когда Mac уже занят: оставляем ему гигабайт, но машину урезаем не больше чем на два.
+    /// freePercent — сколько памяти macOS считает доступной.
+    public func fit(_ wanted: Int, freePercent: Int) -> Int {
+        let free = memoryGB * min(100, max(0, freePercent)) / 100
+        return min(wanted, max(4, wanted - 2, free - 1))
+    }
 }
 
 public enum Profile: String, Codable, CaseIterable, Sendable {

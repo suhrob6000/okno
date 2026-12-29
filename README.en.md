@@ -48,7 +48,8 @@ Okno resumes interrupted downloads where they stopped and verifies the publisher
 | Snapshots, duplicates, port forwarding | yes | yes |
 | Coherence, printing, notifications, automatic pause | yes | no |
 
-- **Coherence.** Every Windows app gets its own Mac window, and the Start menu moves to the Dock.
+- **Coherence.** Every Windows app gets its own Mac window, and the Start menu moves to the Dock. Windows can sit on any of your Mac’s displays and maximize within the one they are on.
+- **Keyboard shortcuts** from any app: ⌃⌥⌘W shows or hides Windows, ⌃⌥⌘P pauses it, ⌃⌥⌘1–3 open your pinned apps. Change them in Okno’s settings (⌘,).
 - **Windows documents in Mac apps.** A spreadsheet from Windows opens in, say, Excel on the Mac, and when you press ⌘S your changes go back to the original file. If that file has changed in the meantime, Okno saves your changes next to it. You choose which app opens spreadsheets, documents, PDFs and links in the machine's settings.
 - **Feels native.** Windows follows the light or dark appearance and the keyboard language of your Mac.
 - **Everything included.** The Windows drivers and folder sharing are built in. You don't need Homebrew.
@@ -58,7 +59,8 @@ Okno resumes interrupted downloads where they stopped and verifies the publisher
 
   <img src="docs/images/center.png" width="340" alt="Okno control centre in the menu bar">
 
-- **Resource profiles.** The automatic one adjusts cores and memory for the next start based on load. If the Mac runs low on memory, Okno offers to pause Windows or shut it down.
+- **Resource profiles.** The automatic one adjusts cores and memory for the next start based on load and on how much memory the Mac has free. If the Mac runs low on memory, Okno offers to pause Windows or shut it down.
+- **After a crash.** If the engine fails, Okno saves a log and restarts the machine once on its own.
 - **Clean system.** Right after installing Windows, Okno takes a snapshot you can return to.
 - **Diagnostic report** for bug reports, without names, folders or passwords.
 - **Tools** for the Mac: screen captures and other small helpers, in the spirit of Toolbox.
@@ -70,16 +72,18 @@ Okno resumes interrupted downloads where they stopped and verifies the publisher
 ## Good to know
 
 - The app is young. Keep copies of important data.
-- Known bug: with 3D on, some labels in Windows Explorer occasionally disappear. Try opening the window again; it doesn't happen with 3D off. This is a fault in the 3D driver.
+- Known issue: with 3D on, about one Explorer window in a hundred opens without its address bar and buttons. Open it again.
 - The 3D driver for Windows is experimental. If the picture breaks, turn off "3D acceleration with Metal" in the machine's settings.
 - Apps for regular PCs (x64) run through the emulator built into Windows. Games with anti-cheat and apps with their own x64 drivers won't start.
-- In Coherence, the covered part of a window isn't updated while it is hidden, so Mission Control may show an older picture there.
+- In Coherence, the covered part of a window is refreshed about every 10 seconds, so Mission Control may lag slightly.
+- Multiple displays have only been tested on one screen split into two imaginary halves. If something looks wrong, turn off Coherence on all displays in the machine's settings.
+- Some Windows 11 24H2 images lack the Print to PDF driver. In that case Mac Printer appears after a Windows update.
 - After you update Okno, macOS may ask about folder and microphone access again: the app has no permanent developer signature.
 - Versions up to and including 0.7.3 can't update themselves. Replace Okno in Applications by hand; your machines and settings are kept.
 
 ## Building from source
 
-You need Xcode. The script downloads the engine from the official [UTM](https://github.com/utmapp/UTM) and [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) releases and builds Samba and wimlib from source. Checksums are verified. The first build takes 10–20 minutes, not counting downloads.
+You need Xcode, `meson` and `ninja` (`brew install meson ninja`). The script downloads the engine from the official [UTM](https://github.com/utmapp/UTM) and [viogpu-wddm](https://github.com/utmapp/viogpu-wddm) releases and builds Samba, wimlib and `render-server` from source. Checksums are verified. The first build takes 10–20 minutes, not counting downloads.
 
 ```sh
 sh build.sh        # Okno.app next to the script

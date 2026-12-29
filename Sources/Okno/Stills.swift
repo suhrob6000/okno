@@ -44,9 +44,9 @@ final class Still {
         return updated
     }
 
-    /// Окно, которого Okno ещё не видел: Windows нарисовала его отдельно.
+    /// Окно, которого Okno ещё не видел или давно не видел целиком: Windows нарисовала его отдельно.
     func take(_ picture: CGImage, for rect: CGRect, like source: MTLTexture, device: MTLDevice) {
-        guard image == nil, let new = blank(like: source, rect, shared: true) else { return }
+        guard let new = blank(like: source, rect, shared: true) else { return }
         let w = new.width, h = new.height
         let order: CGImageAlphaInfo = .noneSkipFirst, rgba = source.pixelFormat == .rgba8Unorm
         guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,

@@ -49,6 +49,9 @@ final class Store: ObservableObject {
             let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
             MainActor.assumeIsolated { self?.sessions.values.forEach { $0.refreshVolumes(without: url) } }
         }
+        disks.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { debugLog("mac woke"); self?.sessions.values.forEach { $0.macWoke() } }
+        }
         Toasts.shared.start()
         memory.start(self)
         Toasts.shared.relief = { [weak self] id, off in
@@ -75,6 +78,7 @@ final class Store: ObservableObject {
                 // поэтому Windows запускается ещё раз. Пока она выключена, снимаем чистую систему.
                 if vm.display == .virtio || secret { clean.insert(vm.id); restart(vm) }
             } else if restarting.contains(vm.id) { restart(vm) }   // Windows успела перезагрузиться сама и запрос пропустила
+            debugLog("agent \(message["times"] ?? "")")
             session.attach(link, version: message["version"] as? String ?? "", build: message["system"] as? String ?? "")
         } else { session.handle(message) }
     }
@@ -311,6 +315,9 @@ final class Store: ObservableObject {
         // Только в проверочной сборке: сообщение агенту или создание значка.
         if LauncherApps.scheme != "okno", ProcessInfo.processInfo.environment["OKNO_DEBUG"] != nil, let text = address.query?.removingPercentEncoding {
             if address.host == "state", text == "on", let vm = vms.first { start(vm) }
+            if address.host == "state", text == "quit" { quitWhenOff() }
+            if address.host == "state", text == "wake" { sessions.values.forEach { $0.macWoke() } }
+            if address.host == "key", let action = HotAction(rawValue: text) { perform(action) }
             if address.host == "center" { ControlCenter.debugWindow(self, text) }
             for (id, session) in sessions {
                 if address.host == "agent", let m = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] { session.ask(m) }
@@ -363,9 +370,11 @@ final class Store: ObservableObject {
         }
         run(vm) { $0.launch(path: app.path) }
     }
+    /// Запущены с меньшей памятью, чем настроено: по такому сеансу о нужной памяти не судим.
+    private var lean: Set<UUID> = []
     /// Автоматический профиль: ресурсы следующего запуска по нагрузке этого.
     private func learn(_ vm: VMConfig) {
-        guard let load = sessions[vm.id]?.load, var new = vms.first(where: { $0.id == vm.id }), new.profile == .auto, !vm.installing else { return }
+        guard !lean.contains(vm.id), let load = sessions[vm.id]?.load, var new = vms.first(where: { $0.id == vm.id }), new.profile == .auto, !vm.installing else { return }
         let next = load.next(cpus: new.cpus, memoryGB: new.memoryGB, host: Host.resources)
         guard next != (new.cpus, new.memoryGB) else { return }
         (new.cpus, new.memoryGB) = next
@@ -471,7 +480,11 @@ final class Store: ObservableObject {
         } catch { self.error = String(localized: "Общие папки не подключены: \(error.localizedDescription)") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: engine?.launcher ?? qemu.system)
-        process.arguments = qemu.arguments(for: vm, paths: paths, shares: server?.command, screen: Self.guestScreen(vm),
+        // Автоматический профиль смотрит и на то, сколько памяти у Mac свободно сейчас.
+        var now = vm
+        if vm.profile == .auto, !vm.installing { now.memoryGB = Host.resources.fit(vm.memoryGB, freePercent: Host.freeMemoryPercent) }
+        if now.memoryGB < vm.memoryGB { lean.insert(vm.id); debugLog("память \(now.memoryGB) из \(vm.memoryGB) ГБ") } else { lean.remove(vm.id) }
+        process.arguments = qemu.arguments(for: now, paths: paths, shares: server?.command, screen: Self.guestScreen(vm),
                                            engine: engine, refresh: min(120, NSScreen.main?.maximumFramesPerSecond ?? 60), discard: discard, bridge: bridge)
         if let engine {
             let cache = root.appendingPathComponent("Shaders")
@@ -492,6 +505,7 @@ final class Store: ObservableObject {
             try process.run()
             processes[vm.id] = process
             states[vm.id] = .running
+            started[vm.id] = Date()
             sessions[vm.id] = try Session(vm: vm, socket: paths.display.path, shares: server, is3D: engine != nil, mode: mode) { [weak self] in self?.error = $0 }
             let id = vm.id
             sessions[id]?.agentSocket = paths.guestAgent.path
@@ -510,15 +524,20 @@ final class Store: ObservableObject {
     }
 
     private var restarting: Set<UUID> = []
+    private var started: [UUID: Date] = [:]
+    /// Когда машину последний раз пришлось поднимать после сбоя.
+    private var recovered: [UUID: Date] = [:]
     /// Только что установленные: перед вторым запуском с них снимают «Чистую систему».
     private var clean: Set<UUID> = []
     /// Следит за памятью Mac.
     let memory = MemoryGuard()
     private func ended(_ vm: VMConfig, status: Int32) {
         learn(vm)
+        let quitting = quitUntil > Date()
         defer {
+            if quitting, processes.isEmpty, !isBusy { DispatchQueue.main.async { NSApp.terminate(nil) } }
             let first = clean.remove(vm.id) != nil && status == 0
-            if restarting.remove(vm.id) != nil, status == 0, let fresh = vms.first(where: { $0.id == vm.id }) {
+            if restarting.remove(vm.id) != nil, status == 0, !quitting, let fresh = vms.first(where: { $0.id == vm.id }) {
                 Task {
                     if first { await snapshot("-c", String(localized: "Чистая система"), fresh) }
                     start(fresh)
@@ -538,6 +557,19 @@ final class Store: ObservableObject {
         SharedFolderServer.clear(paths.shares)   // там пароль этого запуска
         if status != 0 {
             let log = (try? String(contentsOf: paths.log, encoding: .utf8)) ?? ""
+            // Новый запуск начнёт журнал заново, а для разбора нужен этот.
+            let saved = paths.folder.appendingPathComponent("crash.log")
+            try? FileManager.default.removeItem(at: saved)
+            try? FileManager.default.copyItem(at: paths.log, to: saved)
+            let ran = started[vm.id].map { Date().timeIntervalSince($0) } ?? 0
+            if !vm.installing, !quitting, !temporary.contains(vm.id), let fresh = vms.first(where: { $0.id == vm.id }),
+               Recovery.shouldRestart(status: status, ran: ran, sinceLast: recovered[vm.id].map { Date().timeIntervalSince($0) }) {
+                debugLog("crash \(status), restarting")
+                recovered[vm.id] = Date()
+                Toasts.shared.show(app: vm.name, texts: [String(localized: "Машина неожиданно остановилась"), String(localized: "Okno запускает её снова. Несохранённые данные в программах могли пропасть.")], vm: vm.id)
+                start(fresh)
+                return
+            }
             error = String(localized: "QEMU завершился с ошибкой \(status).\n\(String(log.suffix(600)))")
         }
     }
@@ -578,7 +610,10 @@ final class Store: ObservableObject {
     }
 
     func pause(_ vm: VMConfig) { send("stop", vm, then: .paused) }
-    func resume(_ vm: VMConfig) { send("cont", vm, then: .running) }
+    func resume(_ vm: VMConfig) {
+        sessions[vm.id]?.resumed()
+        send("cont", vm, then: .running)
+    }
     /// Windows на паузе не услышит кнопку питания, поэтому сначала будим.
     /// Завершает Windows и сразу запускает её с новыми настройками машины.
     private func restart(_ vm: VMConfig) {
@@ -589,6 +624,8 @@ final class Store: ObservableObject {
         }
     }
     func shutdown(_ vm: VMConfig) {
+        // Давно не тронутую Windows автопауза усыпила бы посреди выключения.
+        sessions[vm.id]?.resumed()
         guard state(vm) == .paused else { send("system_powerdown", vm); return }
         let socket = paths(vm).socket.path
         states[vm.id] = .running
@@ -598,6 +635,12 @@ final class Store: ObservableObject {
         }
     }
     func forceOff(_ vm: VMConfig) { send("quit", vm) }
+    /// До какого времени ждём выключения машин, чтобы закрыть Okno. Если Windows держит несохранённый документ, позже не выходим неожиданно.
+    private var quitUntil = Date.distantPast
+    func quitWhenOff() {
+        quitUntil = Date().addingTimeInterval(300)
+        for vm in vms where processes[vm.id] != nil { shutdown(vm) }
+    }
 
     private func windowClosed(_ id: UUID) {
         guard let vm = vms.first(where: { $0.id == id }) else { return }

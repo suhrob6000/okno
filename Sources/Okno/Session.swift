@@ -58,6 +58,8 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
     private let view: DisplayView
     private let window: NSWindow
     private var guests: GuestWindows?
+    private var screensWork: DispatchWorkItem?
+    private var screensWatch: NSObjectProtocol?
     private var desktop: [String: Any]?
     private var startApp: StartApp?, dock: DockPrograms?, programs: [[Any]] = []
     private lazy var seamless = Seamless(vm: vm, inWindows: { [weak self] in self?.isKey ?? false }, tell: { [weak self] in self?.agent?.send($0) })
@@ -100,6 +102,9 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
         Task { await connect(socket) }
+        screensWatch = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.screensChanged() }
+        }
         checkFolderAccess()
         documents = DocumentBridge(exchange: shares?.exchange, ask: { [weak self] in
             guard let agent = self?.agent else { return false }
@@ -127,6 +132,8 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         lastUse = Date()
         if asleep { wake() }
     }
+    /// Паузу сняли: простой считаем заново, иначе автопауза тут же вернула бы её.
+    func resumed() { lastUse = Date() }
     /// Без человека Windows может быть занята: качать, считать, играть музыку, обслуживать сеть.
     var canSleep: Bool {
         agentConnected && transfer == nil && usb.isEmpty && !vm.bridged && vm.forwards.isEmpty
@@ -160,6 +167,12 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
                                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { window.sendEvent(e) }
         }
     }
+    /// Mac проснулся. Время сна не считается простоем, иначе Windows тут же встала бы на автопаузу.
+    func macWoke() {
+        guard !asleep else { return }
+        lastUse = Date()
+        syncClock()
+    }
     /// Часы Windows стоят, пока она на паузе или Mac спит.
     func syncClock() {
         guard !asleep else { return }
@@ -185,6 +198,7 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         refreshVolumes()
         if mode == .coherence { sendCoherence(true); showDock() }
         if view.scale != oldScale || vm.screenSize != old.screenSize || vm.screenScale != old.screenScale || vm.coherenceScale != old.coherenceScale { resizeGuest() }
+        if vm.usesAllScreens != old.usesAllScreens { screensChanged() }
     }
 
     private func connect(_ socket: String) async {
@@ -245,6 +259,8 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
     func end() {
         ended = true
         timers.forEach { $0.invalidate() }
+        if let screensWatch { NotificationCenter.default.removeObserver(screensWatch) }
+        screensWork?.cancel()
         resizeWork?.cancel()
         resizeCheck?.cancel()
         documents.end()
@@ -372,12 +388,12 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func enterCoherence() {
-        let screen = window.screen ?? NSScreen.main ?? NSScreen.screens[0]
+        let area = coherenceArea(on: window.screen)
         let k: () -> CGFloat = { [weak self] in
             guard let self, let t = self.framebuffer.texture else { return 1 }
-            return CGFloat(t.width) / screen.frame.width
+            return CGFloat(t.width) / (self.guests?.area ?? area).frame.width
         }
-        guests = GuestWindows(screen: screen, k: k, make: { [weak self] in self?.guestView(k) }, tell: { [weak self] in self?.agent?.send($0) })
+        guests = GuestWindows(area: area, k: k, make: { [weak self] in self?.guestView(k) }, tell: { [weak self] in self?.agent?.send($0) })
         mode = .coherence
         window.orderOut(nil)
         startApp = StartApp(vm: vm, apps: apps)
@@ -386,10 +402,39 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         resizeGuest()
     }
 
+    private func coherenceArea(on main: NSScreen?) -> CoherenceArea {
+        func screen(_ s: NSScreen) -> CoherenceArea.Screen { .init(frame: s.frame, visible: s.visibleFrame) }
+        let main = screen(main ?? NSScreen.main ?? NSScreen.screens[0])
+        // Только для проверок: один экран делим на два воображаемых.
+        if let cut = ProcessInfo.processInfo.environment["OKNO_SPLIT"].flatMap(Double.init) {
+            let (l, r) = main.frame.divided(atDistance: (main.frame.width * cut).rounded(), from: .minXEdge)
+            let two = [l, r].map { CoherenceArea.Screen(frame: $0, visible: $0.intersection(main.visible)) }
+            return CoherenceArea(screens: two, main: two[0], k: view.scale)
+        }
+        return CoherenceArea(screens: NSScreen.screens.map(screen), main: main, k: view.scale, all: vm.usesAllScreens)
+    }
+    /// Мониторы или Dock изменились: Windows узнаёт новые границы. Система присылает такие сообщения пачкой.
+    private func screensChanged() {
+        screensWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let guests = self.guests else { return }
+                let old = guests.area
+                let new = self.coherenceArea(on: NSScreen.screens.first { $0.frame == old.main.frame } ?? NSScreen.screens.first)
+                guard new != old else { return }
+                guests.move(to: new)
+                self.sendCoherence(true)
+                if new.frame.size != old.frame.size { self.resizeGuest() }
+                self.showGuests()
+            }
+        }
+        screensWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+    }
+
     /// Вид для одного окна Windows.
     private func guestView(_ k: @escaping () -> CGFloat) -> DisplayView? {
-        guard let new = try? DisplayView(framebuffer: framebuffer, single: true), let guests else { return nil }
-        let screen = guests.screen.frame
+        guard let new = try? DisplayView(framebuffer: framebuffer, single: true), guests != nil else { return nil }
         new.crop = .init(outer: .zero, rect: .zero, rounded: true)
         new.client = client
         new.scale = view.scale
@@ -399,7 +444,8 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         new.draggedOut = view.draggedOut
         new.setCursor(view.cursor)
         new.locate = { [weak self] p in
-            self?.framebuffer.texture.map { GuestDesktop.point(p, on: screen, k: k(), frame: CGSize(width: $0.width, height: $0.height)) }
+            guard let self, let screen = self.guests?.area.frame else { return nil }
+            return self.framebuffer.texture.map { GuestDesktop.point(p, on: screen, k: k(), frame: CGSize(width: $0.width, height: $0.height)) }
         }
         new.hits = { [weak self] in self?.guests?.contains($0) ?? false }
         return new
@@ -421,6 +467,7 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         resizeGuest()
     }
 
+    private var guestsPending = false
     private func showGuests() {
         guard let guests, let desktop, let t = framebuffer.texture,
               let new = GuestDesktop(desktop, frame: CGSize(width: t.width, height: t.height)) else { return }
@@ -454,13 +501,9 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func sendCoherence(_ on: Bool) {
-        var insets = [0, 0, 0, 0]
-        if let screen = guests?.screen ?? window.screen ?? NSScreen.main {
-            let f = screen.frame, v = screen.visibleFrame, k = view.scale
-            insets = [v.minX - f.minX, f.maxY - v.maxY, f.maxX - v.maxX, v.minY - f.minY].map { Int(($0 * k).rounded()) }
-        }
-        debugLog("coherence \(on) insets \(insets)")
-        agent?.send(["t": "coherence", "on": on, "taskbar": vm.showTaskbar, "insets": insets])
+        let area = guests?.area ?? coherenceArea(on: window.screen), insets = area.insets(k: view.scale), zones = area.zones(k: view.scale)
+        debugLog("coherence \(on) insets \(insets) zones \(zones)")
+        agent?.send(["t": "coherence", "on": on, "taskbar": vm.showTaskbar, "insets": insets, "zones": zones])
     }
 
     /// Просим Windows взять разрешение, равное размеру вида.
@@ -470,7 +513,7 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
             MainActor.assumeIsolated {
                 // В маленьком окне Windows сохраняет разрешение, картинка просто уменьшается.
                 guard let self, !self.ended, self.mode != .picture else { return }
-                let k = self.view.scale, area = self.guests?.screen.frame.size ?? self.view.bounds.size
+                let k = self.view.scale, area = self.guests?.area.frame.size ?? self.view.bounds.size
                 let (w, h, zoom) = self.vm.guestScreen(width: area.width, height: area.height, k: k, coherence: self.mode == .coherence)
                 guard w >= 640, h >= 400 else { return }
                 debugLog("size \(w)x\(h) k \(k) agent \(self.agent != nil)")
@@ -560,7 +603,10 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         case "windows":
             guard mode == .coherence else { return }
             desktop = m
-            showGuests()
+            // Пока окно тянут, сообщений больше, чем кадров: применяем только последнее из пришедших, иначе края отстают от картинки.
+            guard !guestsPending else { return }
+            guestsPending = true
+            DispatchQueue.main.async { [weak self] in self?.guestsPending = false; self?.showGuests() }
         case "programs":
             programs = m["list"] as? [[Any]] ?? []
             dock?.update(programs)
@@ -592,7 +638,7 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         case "shot":
             guard let id = (m["id"] as? NSNumber)?.intValue, let data = (m["jpg"] as? String).flatMap({ Data(base64Encoded: $0) }), let image = NSBitmapImageRep(data: data)?.cgImage else { return }
             debugLog("shot \(id) \(m["ms"] ?? 0) ms \(data.count) bytes")
-            guests?.shot(id, image)
+            guests?.shot(id, image, took: ((m["ms"] as? NSNumber)?.doubleValue ?? 0) / 1000)
         case "clip":
             guard vm.clipboardMode.fromGuest else { return }
             clipboardState = .ready

@@ -13,7 +13,6 @@ using System.Text;
 using System.ServiceProcess;
 using System.Threading;
 using Microsoft.Win32;
-using System.Web.Script.Serialization;
 using System.Windows.Forms;
 #if WINRT
 using Windows.UI.Notifications;
@@ -71,11 +70,14 @@ static class Native
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, int message, IntPtr a, IntPtr b);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, int flags);
     [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr window);
     public delegate void EventProc(IntPtr hook, uint what, IntPtr window, int target, int child, uint thread, uint time);
+    [StructLayout(LayoutKind.Sequential)] public struct LastInput { public int Size; public uint Time; }
+    [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LastInput info);
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, EventProc proc, int process, int thread, int flags);
     [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -158,16 +160,15 @@ class Clock : ServiceBase
         if (command != Sync) return;
         try
         {
-            var json = new JavaScriptSerializer();
-            var config = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json")));
+            var config = Json.Read(File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json")));
             using (var client = new TcpClient { ReceiveTimeout = 3000, SendTimeout = 3000 })
             {
                 client.Connect("10.0.2.2", Convert.ToInt32(config["port"]));
-                byte[] ask = Encoding.UTF8.GetBytes(json.Serialize(new Dictionary<string, object> { { "t", "time" }, { "token", config["token"] } }) + "\n");
+                byte[] ask = Encoding.UTF8.GetBytes(Json.Write(new Dictionary<string, object> { { "t", "time" }, { "token", config["token"] } }) + "\n");
                 client.GetStream().Write(ask, 0, ask.Length);
                 string line = new StreamReader(client.GetStream()).ReadLine();
                 if (line == null) return;
-                double drift = Drift(json.Deserialize<Dictionary<string, object>>(line)["ms"]);
+                double drift = Drift(Json.Read(line)["ms"]);
                 if (Math.Abs(drift) < 1) return;
                 var now = DateTime.UtcNow.AddSeconds(drift);
                 var time = new Native.SystemTime { Year = (short)now.Year, Month = (short)now.Month, Day = (short)now.Day, Hour = (short)now.Hour,
@@ -247,7 +248,7 @@ class Updater : ServiceBase
 
     static string Token(string folder)
     {
-        var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(folder, "config.json")));
+        var data = Json.Read(File.ReadAllText(Path.Combine(folder, "config.json")));
         return (string)data["token"];
     }
 }
@@ -322,7 +323,6 @@ class Backdrop : Form
 
 partial class Agent : ApplicationContext
 {
-    readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     readonly Dictionary<string, object> config;
     readonly Control ui = new Control();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -344,7 +344,10 @@ partial class Agent : ApplicationContext
     Dictionary<string, object> share;
     volatile string exchange;   // папка обмена на Mac, когда она подключена
     int[] insets = new int[4];   // место под строку меню и Dock в Coherence: слева, сверху, справа, снизу
-    int wantedWidth, wantedHeight, resizeTries, ticks;
+    // ticks — время в долях по 30 мс. Пока человек работает, таймер идёт в этом темпе, в покое вчетверо реже.
+    const int Step = 30, Rest = 4;
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    int wantedWidth, wantedHeight, resizeTries, ticks, ticksBefore, busyUntil;
     readonly DropCatcher catcher = new DropCatcher();
     List<string> dragged = new List<string>();
     volatile bool notify;
@@ -353,9 +356,12 @@ partial class Agent : ApplicationContext
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Okno", "open");
     const long CopyLimit = 500L << 20;
 
+    static DateTime entered, alone;   // для замеров запуска
+
     [STAThread]
     static void Main(string[] args)
     {
+        entered = DateTime.Now;
         if (args.Length > 0 && args[0] == "/service") { ServiceBase.Run(new Updater { ServiceName = "OknoUpdate" }); return; }
         if (args.Length > 0 && args[0] == "/time") { ServiceBase.Run(new Clock { ServiceName = Clock.Service }); return; }
         // Windows открывает документ: передаём путь работающему агенту.
@@ -371,6 +377,7 @@ partial class Agent : ApplicationContext
         {
             // При обновлении ждём, пока завершится прежняя версия.
             try { if (!mutex.WaitOne(10000)) return; } catch (AbandonedMutexException) { }
+            alone = DateTime.Now;
             try { Native.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
             Application.Run(new Agent());
         }
@@ -379,12 +386,12 @@ partial class Agent : ApplicationContext
     Agent()
     {
         string folder = AppDomain.CurrentDomain.BaseDirectory;
-        config = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(folder, "config.json")));
+        config = Json.Read(File.ReadAllText(Path.Combine(folder, "config.json")));
         ui.CreateControl();
         IntPtr force = ui.Handle;
         clipboardSequence = Native.GetClipboardSequenceNumber();
         try { RegisterMacFiles(); } catch (Exception e) { Debug.WriteLine(e); }
-        timer.Interval = 30;
+        timer.Interval = Step;
         timer.Tick += delegate { Tick(); };
         timer.Start();
         catcher.Caught = delegate(string[] paths)
@@ -408,33 +415,39 @@ partial class Agent : ApplicationContext
 
     void Network()
     {
-        while (true)
+        // При входе в Windows сеть появляется не сразу: первую минуту пробуем чаще.
+        var born = Process.GetCurrentProcess().StartTime;
+        double begun = (entered - born).TotalSeconds;
+        for (int tries = 1; ; tries++)
         {
             try
             {
                 using (var client = new TcpClient())
                 {
                     client.NoDelay = true;
-                    client.Connect("10.0.2.2", Convert.ToInt32(config["port"]));
+                    // Порт Okno служба могла сменить уже после запуска агента.
+                    var fresh = Json.Read(File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json")));
+                    client.Connect("10.0.2.2", Convert.ToInt32(fresh["port"]));
                     var reader = new StreamReader(client.GetStream(), new UTF8Encoding(false));
                     stream = client.GetStream();
                     Send(new Dictionary<string, object> {
                         { "t", "hello" }, { "token", config["token"] },
                         { "gpu", File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "gpu.ok")) },
-                        { "version", InstalledVersion() }, { "system", SystemBuild() } });
+                        { "version", InstalledVersion() }, { "system", SystemBuild() },
+                        { "times", new object[] { begun, (alone - born).TotalSeconds, (DateTime.Now - born).TotalSeconds, clock.Elapsed.TotalSeconds, tries } } });
                     SendApps();
                     string line;
                     while ((line = reader.ReadLine()) != null)
                     {
-                        var message = json.Deserialize<Dictionary<string, object>>(line);
-                        ui.Invoke((Action)delegate { try { Handle(message); } catch (Exception e) { Debug.WriteLine(e); } });
+                        var message = Json.Read(line);
+                        ui.Invoke((Action)delegate { Hurry(); try { Handle(message); } catch (Exception e) { Debug.WriteLine(e); } });
                     }
                 }
             }
             catch (Exception e) { Debug.WriteLine(e); }
             stream = null;
             try { ui.Invoke((Action)Disconnected); } catch (InvalidOperationException) { return; }
-            Thread.Sleep(2000);
+            Thread.Sleep(clock.Elapsed.TotalSeconds < 60 ? 250 : 2000);
         }
     }
 
@@ -454,7 +467,7 @@ partial class Agent : ApplicationContext
     {
         var target = stream;
         if (target == null) return;
-        byte[] data = Encoding.UTF8.GetBytes(json.Serialize(message) + "\n");
+        byte[] data = Encoding.UTF8.GetBytes(Json.Write(message) + "\n");
         try { lock (writeLock) target.Write(data, 0, data.Length); } catch (IOException) { } catch (ObjectDisposedException) { }
     }
 
@@ -472,6 +485,7 @@ partial class Agent : ApplicationContext
                     int n = 0;
                     foreach (object value in (System.Collections.IEnumerable)m["insets"]) if (n < 4) insets[n++] = Convert.ToInt32(value);
                 }
+                SetZones(m);
                 SetTaskbar(coherence);
                 Seamless();
                 break;
@@ -661,7 +675,7 @@ partial class Agent : ApplicationContext
         var disk = new DriveInfo("C");
         var area = new Native.Rect();
         Native.SystemParametersInfo(48, 0, ref area, 0);
-        if (gpuName == null || ticks % 660 == 1)
+        if (gpuName == null || Due(660))
         {
             gpuName = "";
             using (var key = Registry.LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Services\\VioGpu3D\\Enum"))
@@ -1018,6 +1032,18 @@ partial class Agent : ApplicationContext
             { "text", error == 0 ? "" : new System.ComponentModel.Win32Exception(error).Message } });
     }
 
+    // Раз в n долей, даже если таймер шёл реже.
+    bool Due(int n) { return ticks / n != ticksBefore / n; }
+    void Hurry() { busyUntil = ticks + 1000 / Step; if (timer.Interval != Step) timer.Interval = Step; }
+    void Pace()
+    {
+        var input = new Native.LastInput { Size = 8 };
+        bool typing = Native.GetLastInputInfo(ref input) && unchecked((uint)Environment.TickCount - input.Time) < 1500;
+        bool busy = typing || ticks < busyUntil || resizeTries > 0 || clipFromMac != null || clipNext > ticks || (layoutOn && !layoutSettled && layoutTries < 6);
+        int interval = busy ? Step : Step * Rest;
+        if (timer.Interval != interval) timer.Interval = interval;
+    }
+
     void Tick()
     {
         if (DateTime.UtcNow > nextCheck)
@@ -1026,18 +1052,21 @@ partial class Agent : ApplicationContext
             if (File.Exists(self) && File.GetLastWriteTimeUtc(self) != started) { Process.Start(self); ExitThread(); return; }
         }
         if (stream == null) return;
-        ticks++;
+        ticksBefore = ticks;
+        ticks = (int)(clock.ElapsedMilliseconds / Step);
+        Pace();
         if (cursors != null) SendCursor();
-        if (!layoutSettled || ticks % 4 == 0) SyncLayout();
-        if (ticks % 66 == 1) SendStats();
-        if (ticks % 10 == 0) OpenRequested();
-        if (ticks % 15 == 0 && resizeTries > 0) Resize();
+        if (!layoutSettled || Due(4)) SyncLayout();
+        if (Due(66)) SendStats();
+        if (Due(10)) OpenRequested();
+        if (Due(15) && resizeTries > 0) Resize();
         // После замены видеодрайвера Windows сбрасывает экран до 1024×768.
-        if (ticks % 100 == 0 && resizeTries == 0 && wantedWidth > 1024 && Native.GetSystemMetrics(0) <= 1024) Resize();
+        if (Due(100) && resizeTries == 0 && wantedWidth > 1024 && Native.GetSystemMetrics(0) <= 1024) Resize();
         // Проводник сам пересчитывает рабочую область, поэтому периодически проверяем её.
-        if (coherence && !showTaskbar && ticks % 30 == 0) ReserveInsets();
-        if (coherence && ticks % 30 == 0) backdrop.Cover();   // после смены разрешения и «Показать рабочий стол»
-        if (coherence) SendWindows();
+        if (coherence && !showTaskbar && Due(30)) ReserveInsets();
+        if (coherence && Due(30)) backdrop.Cover();   // после смены разрешения и «Показать рабочий стол»
+        // О переменах окон Windows сообщает сама, в покое только перепроверяем.
+        if (coherence && (timer.Interval == Step || Due(16))) SendWindows();
         WatchClipboard();
     }
 
@@ -1146,7 +1175,7 @@ partial class Agent : ApplicationContext
             {
                 if (target != 0 || windowsChanged) return;
                 windowsChanged = true;
-                ui.BeginInvoke((Action)delegate { windowsChanged = false; if (coherence) SendWindows(); });
+                ui.BeginInvoke((Action)delegate { windowsChanged = false; Hurry(); if (coherence) SendWindows(); });
             };
             // Активное окно, сворачивание, появление и порядок окон, положение и заголовок.
             foreach (var range in new[] { new uint[] { 3, 3 }, new uint[] { 0x16, 0x17 }, new uint[] { 0x8001, 0x8004 }, new uint[] { 0x800B, 0x800C }, new uint[] { 0x8017, 0x8018 } })
@@ -1361,6 +1390,7 @@ partial class Agent : ApplicationContext
             }
             // Рамка вокруг окна не видна, но за неё его растягивают.
             bool zoomed = Native.IsZoomed(window);
+            if (zones.Count > 1 && !iconic && !popup) KeepInZone(window, zoomed, r, o);
             if (popup && (ex & 0x200000) != 0)
             {
                 if (!Trim(window, ref r)) return true;
@@ -1389,7 +1419,7 @@ partial class Agent : ApplicationContext
         var message = new Dictionary<string, object> {
             { "t", "windows" }, { "w", Native.GetSystemMetrics(0) }, { "h", Native.GetSystemMetrics(1) },
             { "front", front.ToInt64() }, { "list", list } };
-        string text = json.Serialize(message);
+        string text = Json.Write(message);
         SendPrograms(list);
         if (text == lastWindows) return;
         lastWindows = text;
@@ -1452,7 +1482,7 @@ partial class Agent
     {
         if (clipFromMac != null)
         {
-            if (ticks % 5 == 0) TakeClipboard();
+            if (Due(5)) TakeClipboard();
             return;
         }
         uint sequence = Native.GetClipboardSequenceNumber();
@@ -1590,12 +1620,17 @@ partial class Agent
     List<Opened> OpenedDocuments()
     {
         if (opened != null) return opened;
-        try { opened = json.Deserialize<List<Opened>>(File.ReadAllText(OpenedList)); } catch (Exception) { }
+        try
+        {
+            opened = ((List<object>)Json.Value(File.ReadAllText(OpenedList))).Cast<Dictionary<string, object>>()
+                .Select(o => new Opened { Id = (string)o["Id"], Path = (string)o["Path"], Hash = (string)o["Hash"] }).ToList();
+        }
+        catch (Exception) { }
         return opened ?? (opened = new List<Opened>());
     }
     void SaveOpened()
     {
-        try { Directory.CreateDirectory(Path.GetDirectoryName(OpenedList)); File.WriteAllText(OpenedList, json.Serialize(opened)); } catch (IOException) { }
+        try { Directory.CreateDirectory(Path.GetDirectoryName(OpenedList)); File.WriteAllText(OpenedList, Json.Write(opened.Select(o => new Dictionary<string, object> { { "Id", o.Id }, { "Path", o.Path }, { "Hash", o.Hash } }))); } catch (IOException) { }
     }
     void Remember(string id, string path, string hash)
     {

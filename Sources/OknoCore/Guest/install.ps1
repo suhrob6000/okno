@@ -94,24 +94,17 @@ if (-not (Select-String -Path $hosts -Pattern '^\s*10\.0\.2\.4\s+Mac\b' -Quiet))
     Add-Content -Path $hosts -Value "`r`n10.0.2.4 Mac # Okno" -Encoding ASCII
 }
 
-# «Принтер Mac»: Windows делает PDF встроенным драйвером и отдаёт его агенту, печатает macOS.
-try {
-    Start-Service Spooler -ErrorAction Stop
-    if (-not (Get-PrinterPort -Name 'OknoMac' -ErrorAction SilentlyContinue)) {
-        Add-PrinterPort -Name 'OknoMac' -PrinterHostAddress '127.0.0.1' -PortNumber 47812 -ErrorAction Stop
-    }
-    if (-not (Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.PortName -eq 'OknoMac' })) {
-        Add-Printer -Name (T 'Принтер Mac' 'Mac Printer') -DriverName 'Microsoft Print To PDF' -PortName 'OknoMac' -ErrorAction Stop
-    }
-} catch { Write-Output "Принтер Mac не добавлен: $_" }
+# «Принтер Mac» ставит отдельный сценарий: он остаётся в Windows и при нужде повторяет попытку.
+if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'printer.ps1') $target -Force }
+& (Join-Path $target 'printer.ps1')
 
 if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'config.json') $target -Force }
 $csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework*\v4.0.30319\csc.exe" | Sort-Object { $_.FullName -notmatch 'Arm64' } | Select-Object -First 1
 $exe = Join-Path $target 'OknoAgent.exe'
 $new = Join-Path $target 'OknoAgent.new.exe'
 Remove-Item $new -Force -ErrorAction SilentlyContinue
-$source = 'OknoAgent.cs', 'Seamless.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
-$common = '/nologo', '/codepage:65001', '/target:winexe', '/optimize+', "/out:$new", '/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Drawing.dll',
+$source = 'OknoAgent.cs', 'Seamless.cs', 'Json.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$common = '/nologo', '/codepage:65001', '/target:winexe', '/optimize+', "/out:$new", '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Drawing.dll',
     "/lib:$($csc.DirectoryName)\WPF", '/r:UIAutomationClient.dll', '/r:UIAutomationTypes.dll', '/r:WindowsBase.dll'
 # Уведомления Windows доступны через WinRT. Если сборка с ним не удалась, агент работает без них.
 $meta = "$env:WINDIR\System32\WinMetadata"
@@ -126,6 +119,12 @@ if (Test-Path $new) {
     Move-Item $new $exe -Force
     Get-ChildItem $target -Filter 'old-*.exe' | Remove-Item -Force -ErrorAction SilentlyContinue
     Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'OknoAgent' "`"$exe`""
+    # Автозапуск Windows откладывает секунд на пятнадцать, задачу при входе запускает сразу. Запись в Run остаётся запасной.
+    try {
+        Register-ScheduledTask -TaskName 'OknoAgent' -Force -ErrorAction Stop -Action (New-ScheduledTaskAction -Execute $exe) -Trigger (New-ScheduledTaskTrigger -AtLogOn) `
+            -Principal (New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited) `
+            -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null
+    } catch { Write-Output "Быстрый запуск агента не настроен: $_" }
     if (-not (Get-Service OknoUpdate -ErrorAction SilentlyContinue)) {
         New-Service -Name OknoUpdate -DisplayName (T 'Okno: обновление агента' 'Okno: agent update') -BinaryPathName "`"$exe`" /service" -StartupType Automatic
     }

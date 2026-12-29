@@ -31,6 +31,13 @@ final class ScreenTests: XCTestCase {
         vm.pauseAfter = 0
         XCTAssertEqual(try JSONDecoder().decode(VMConfig.self, from: JSONEncoder().encode(vm)), vm)
     }
+    func testRestartAfterCrash() {
+        XCTAssertTrue(Recovery.shouldRestart(status: 6, ran: 600, sinceLast: nil))
+        XCTAssertFalse(Recovery.shouldRestart(status: 0, ran: 600, sinceLast: nil))    // выключили как обычно
+        XCTAssertFalse(Recovery.shouldRestart(status: 6, ran: 5, sinceLast: nil))      // не запускается вовсе
+        XCTAssertFalse(Recovery.shouldRestart(status: 6, ran: 600, sinceLast: 900))    // падает снова и снова
+        XCTAssertTrue(Recovery.shouldRestart(status: 6, ran: 600, sinceLast: 1800))
+    }
     func testPausesOnlyIdleWindows() {
         XCTAssertTrue(Idle.shouldPause(after: 15, idle: 900, cpu: [2, 5, 3]))
         XCTAssertFalse(Idle.shouldPause(after: 15, idle: 899, cpu: [2]))

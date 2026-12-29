@@ -830,6 +830,7 @@ struct SettingsView: View {
                 Toggle("Полное разрешение Retina", isOn: $vm.retina)
                 if vm.isWindows {
                     Toggle("Показывать панель задач в Coherence", isOn: $vm.showTaskbar)
+                    Toggle("Coherence на всех мониторах", isOn: $vm.usesAllScreens)
                     Toggle("Значки открытых программ Windows в Dock и ⌘Tab", isOn: $vm.showsDockIcons)
                 }
             } header: { Text("Экран") } footer: {

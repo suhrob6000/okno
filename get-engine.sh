@@ -33,13 +33,8 @@ for name in $frameworks; do
   codesign --force -s - "$out/Frameworks/$name.framework" 2>/dev/null
 done
 
-# Отдельный процесс, который рисует на видеокарте Mac.
-server="$out/bin/render-server"
-lipo "$app/XPCServices/QEMUHelper.xpc/Contents/MacOS/QEMURenderServer.app/Contents/MacOS/QEMURenderServer" -thin arm64 -output "$server"
-codesign --remove-signature "$server"
-otool -l "$server" | awk '/LC_RPATH/{f=1} f&&$1=="path"{print $2;f=0}' | sort -u | while read -r r; do install_name_tool -delete_rpath "$r" "$server"; done
-install_name_tool -add_rpath @executable_path/../Frameworks "$server"
-codesign --force -s - "$server" 2>/dev/null
+# Отдельный процесс, который рисует на видеокарте Mac. Из выпуска UTM не берём: в нём у окон Windows пропадают надписи.
+sh build-render-server.sh "$out/bin/render-server"
 
 clang -O2 -Wall -arch arm64 -mmacosx-version-min=14.0 Engine/launcher.c -o "$out/bin/qemu" -Wl,-rpath,@executable_path/../Frameworks
 cp "$out/bin/qemu" "$out/bin/qemu-img"

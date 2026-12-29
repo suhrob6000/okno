@@ -22,7 +22,12 @@ static class NativeSeamless
     [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int access, bool inherit, int process);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool QueryFullProcessImageName(IntPtr process, int flags, System.Text.StringBuilder name, ref int size);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr window, int flags);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr monitor, int type, out int x, out int y);
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Placement { public int Size, Flags, Show, MinX, MinY, MaxX, MaxY; public Native.Rect Normal; }
+    [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr window, ref Placement place);
 }
 
 partial class Agent
@@ -42,9 +47,79 @@ partial class Agent
             case "lang": LanguageFromMac((string)m["id"], m.ContainsKey("enter")); break;
             case "shot":
                 var window = new IntPtr(Convert.ToInt64(m["id"]));
-                new Thread(delegate() { SendShot(window); }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+                bool again = m.ContainsKey("again");
+                new Thread(delegate() { SendShot(window, again); }) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
                 break;
         }
+    }
+
+    // Несколько мониторов Mac для Windows — один большой. Разворачиваем окно на том экране, где оно было,
+    // и возвращаем окна, которые оказались там, где экрана нет.
+    readonly List<Native.Rect> zones = new List<Native.Rect>();
+    readonly Dictionary<IntPtr, int> zoneTries = new Dictionary<IntPtr, int>();
+    void SetZones(Dictionary<string, object> m)
+    {
+        zones.Clear();
+        zoneTries.Clear();
+        if (!coherence || !m.ContainsKey("zones")) return;
+        foreach (object item in (System.Collections.IEnumerable)m["zones"])
+        {
+            var v = new List<int>();
+            foreach (object n in (System.Collections.IEnumerable)item) v.Add(Convert.ToInt32(n));
+            if (v.Count == 4) zones.Add(new Native.Rect { L = v[0], T = v[1], R = v[0] + v[2], B = v[1] + v[3] });
+        }
+    }
+    static long Shared(Native.Rect a, Native.Rect b)
+    {
+        return (long)Math.Max(0, Math.Min(a.R, b.R) - Math.Max(a.L, b.L)) * Math.Max(0, Math.Min(a.B, b.B) - Math.Max(a.T, b.T));
+    }
+    static long Distance(Native.Rect zone, int x, int y)
+    {
+        long dx = Math.Max(0, Math.Max(zone.L - x, x - zone.R)), dy = Math.Max(0, Math.Max(zone.T - y, y - zone.B));
+        return dx * dx + dy * dy;
+    }
+    Native.Rect ZoneOf(Native.Rect r)
+    {
+        return zones.OrderByDescending(z => Shared(z, r)).ThenBy(z => Distance(z, (r.L + r.R) / 2, (r.T + r.B) / 2)).First();
+    }
+    // seen — видимая часть окна, outer — вместе с невидимой рамкой.
+    void KeepInZone(IntPtr window, bool zoomed, Native.Rect seen, Native.Rect outer)
+    {
+        if (Native.GetAsyncKeyState(1) < 0) return;   // окно ещё тащат
+        Native.Rect zone;
+        if (zoomed)
+        {
+            var place = new NativeSeamless.Placement { Size = Marshal.SizeOf(typeof(NativeSeamless.Placement)) };
+            if (!NativeSeamless.GetWindowPlacement(window, ref place)) return;
+            // Обычное положение Windows хранит относительно рабочей области.
+            var work = new Native.Rect();
+            Native.SystemParametersInfo(48, 0, ref work, 0);
+            var normal = place.Normal;
+            normal.L += work.L; normal.R += work.L; normal.T += work.T; normal.B += work.T;
+            zone = ZoneOf(normal);
+            if (Near(seen, zone)) { zoneTries.Remove(window); return; }
+        }
+        else
+        {
+            // Заголовок виден хотя бы на одном экране: такое окно человек достанет сам.
+            var head = new Native.Rect { L = seen.L, T = seen.T, R = seen.R, B = seen.T + 40 };
+            if (zones.Any(z => Shared(z, head) >= 60 * 20)) { zoneTries.Remove(window); return; }
+            zone = ZoneOf(seen);
+        }
+        // Программа может настоять на своём: не спорим бесконечно.
+        int tries;
+        zoneTries.TryGetValue(window, out tries);
+        if (tries >= 3) return;
+        zoneTries[window] = tries + 1;
+        if (zoomed)
+            Native.SetWindowPos(window, IntPtr.Zero, zone.L + outer.L - seen.L, zone.T + outer.T - seen.T,
+                zone.R - zone.L + (outer.R - outer.L) - (seen.R - seen.L), zone.B - zone.T + (outer.B - outer.T) - (seen.B - seen.T), 0x4014);
+        else
+            Native.SetWindowPos(window, IntPtr.Zero, Math.Max(zone.L, Math.Min(outer.L, zone.R - (outer.R - outer.L))), Math.Max(zone.T, Math.Min(outer.T, zone.B - (outer.B - outer.T))), 0, 0, 0x4015);
+    }
+    static bool Near(Native.Rect a, Native.Rect b)
+    {
+        return Math.Abs(a.L - b.L) < 4 && Math.Abs(a.T - b.T) < 4 && Math.Abs(a.R - b.R) < 4 && Math.Abs(a.B - b.B) < 4;
     }
 
     // Светлая или тёмная тема, как на Mac. Обои, прозрачность и цвет выделения не меняются.
@@ -154,7 +229,7 @@ partial class Agent
             SendLanguage();
             return;
         }
-        if (layoutTries > 0 && ticks % 4 != 0) return;   // просим не чаще раза в 120 мс, а проверяем чаще
+        if (layoutTries > 0 && !Due(4)) return;   // просим не чаще раза в 120 мс, а проверяем чаще
         if (++layoutTries > 5) return;   // программа не слушается, например консоль
         IntPtr layout = LayoutFor(language);
         if (layout == IntPtr.Zero) { layoutTries = 6; return; }
@@ -184,7 +259,7 @@ partial class Agent
             list.Add(new object[] { item[0], program[0], program[1] });
         }
         foreach (int gone in programs.Keys.Where(p => !alive.Contains(p)).ToList()) programs.Remove(gone);
-        string text = json.Serialize(list.OrderBy(i => (long)i[0]));
+        string text = Json.Write(list.OrderBy(i => (long)i[0]));
         if (text == lastPrograms) return;
         lastPrograms = text;
         Send(new Dictionary<string, object> { { "t", "programs" }, { "list", list } });
@@ -204,16 +279,26 @@ partial class Agent
         return new[] { path.ToString(), name.Trim() };
     }
 
-    // Окно открылось под другими, и Okno его ещё не видел: один раз рисуем его отдельно.
-    void SendShot(IntPtr window)
+    // Закрытое другими окно рисуем отдельно: Okno его ещё не видел (again = false) или обновляет картинку.
+    readonly Dictionary<IntPtr, string> shots = new Dictionary<IntPtr, string>();
+    static double Zoom(IntPtr window)
+    {
+        int x, y, own = Native.GetDpiForWindow(window);
+        if (own <= 0 || NativeSeamless.GetDpiForMonitor(NativeSeamless.MonitorFromWindow(window, 2), 0, out x, out y) != 0 || x <= 0) return 1;
+        return (double)own / x;
+    }
+    void SendShot(IntPtr window, bool again)
     {
         try
         {
             Native.Rect whole, seen;
             if (!Native.IsWindow(window) || Native.IsIconic(window) || NativeSeamless.IsHungAppWindow(window) || !Native.GetWindowRect(window, out whole)) return;
             if (Native.DwmGetWindowAttribute(window, 9, out seen, 16) != 0) seen = whole;
-            int width = whole.R - whole.L, height = whole.B - whole.T;
-            var crop = new System.Drawing.Rectangle(seen.L - whole.L, seen.T - whole.T, seen.R - seen.L, seen.B - seen.T);
+            // Программу без поддержки масштаба экрана Windows рисует мелко и сама растягивает. Okno растянет так же.
+            double part = Zoom(window);
+            int width = (int)Math.Ceiling((whole.R - whole.L) * part), height = (int)Math.Ceiling((whole.B - whole.T) * part);
+            var crop = new System.Drawing.Rectangle((int)Math.Round((seen.L - whole.L) * part), (int)Math.Round((seen.T - whole.T) * part),
+                (int)Math.Round((seen.R - seen.L) * part), (int)Math.Round((seen.B - seen.T) * part));
             crop.Intersect(new System.Drawing.Rectangle(0, 0, width, height));
             if (crop.Width < 2 || crop.Height < 2 || (long)width * height > 20000000) return;
             var watch = Stopwatch.StartNew();
@@ -227,12 +312,21 @@ partial class Agent
                     graphics.ReleaseHdc(dc);
                 }
                 if (!drawn) return;
-                using (var part = bitmap.Clone(crop, PixelFormat.Format32bppRgb))
+                using (var cut = bitmap.Clone(crop, PixelFormat.Format32bppRgb))
                 using (var memory = new MemoryStream())
                 using (var options = new EncoderParameters(1))
                 {
                     options.Param[0] = new EncoderParameter(Encoder.Quality, 88L);
-                    part.Save(memory, ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid), options);
+                    cut.Save(memory, ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid), options);
+                    string hash;
+                    using (var md5 = System.Security.Cryptography.MD5.Create()) hash = Convert.ToBase64String(md5.ComputeHash(memory.ToArray()));
+                    lock (shots)
+                    {
+                        string old;
+                        if (again && shots.TryGetValue(window, out old) && old == hash) return;   // окно не изменилось
+                        if (shots.Count > 200) shots.Clear();
+                        shots[window] = hash;
+                    }
                     Send(new Dictionary<string, object> { { "t", "shot" }, { "id", window.ToInt64() }, { "ms", watch.ElapsedMilliseconds }, { "jpg", Convert.ToBase64String(memory.ToArray()) } });
                 }
             }

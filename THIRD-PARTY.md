@@ -3,21 +3,24 @@
 Исходники самого Okno распространяются по лицензии MIT ([LICENSE](LICENSE)). В готовую сборку (DMG) также входят
 отдельные программы и библиотеки со своими лицензиями. Samba и wimlib `build-tools.sh` собирает из неизменённых официальных
 исходников. Файлы остальных не изменены: `get-engine.sh` берёт их из официальных
-выпусков, оставляет код для Apple Silicon и подписывает заново. У `render-server` дополнительно изменён путь поиска библиотек.
+выпусков, оставляет код для Apple Silicon и подписывает заново. `render-server` собирает `build-render-server.sh` из исходников
+virglrenderer с заплатками из [`Engine/render-server`](Engine/render-server).
 
-The Okno source code is MIT licensed. Release builds also contain the unmodified components below, taken by
+The Okno source code is MIT licensed. Release builds also contain the components below, taken unmodified by
 `get-engine.sh` from the official releases, thinned to arm64 and re-signed.
-Samba and wimlib are built by `build-tools.sh` from unmodified official sources.
+Samba and wimlib are built by `build-tools.sh` from unmodified official sources. `render-server` is built by
+`build-render-server.sh` from virglrenderer with the patches in `Engine/render-server`.
 
 | Компонент | Лицензия | Исходный код |
 | --- | --- | --- |
 | QEMU 10.0.12, UTM Edition (`qemu-aarch64-softmmu`, `qemu-img`) | GPL-2.0 | <https://github.com/utmapp/qemu/releases/tag/v10.0.12-utm> |
-| UTM 5.0.9 (сборка библиотек, `render-server`) | Apache-2.0 | <https://github.com/utmapp/UTM/tree/v5.0.9> |
+| UTM 5.0.9 (сборка библиотек) | Apache-2.0 | <https://github.com/utmapp/UTM/tree/v5.0.9> |
 | EDK II (`edk2-*.fd`), SeaBIOS (`vgabios-ramfb.bin`) | BSD-2-Clause-Patent и другие; LGPL-3.0 | в составе исходников QEMU |
 | Драйвер Windows viogpu-wddm 0.6 | BSD-3-Clause; Mesa — MIT | <https://github.com/utmapp/viogpu-wddm/tree/v0.6> |
 | Драйверы Windows virtio-win 0.1.302 (NetKVM, viogpudo, Balloon, vioserial), без изменений | BSD-3-Clause ([текст](licenses/virtio-win.txt)) | <https://github.com/virtio-win/kvm-guest-drivers-windows> |
 | DXMT | LGPL-2.1-or-later | <https://github.com/utmapp/dxmt> |
-| virglrenderer | MIT | <https://github.com/utmapp/virglrenderer> |
+| virglrenderer (`virglrenderer.1` — без изменений, `render-server` — с заплатками) | MIT | <https://github.com/utmapp/virglrenderer/tree/dd0652b13e589c4c124ea79123a3adcd85173f4f> |
+| directx-native (описания Direct3D, внутри `render-server`) | Apache-2.0 | <https://github.com/osy/directx-native/tree/942bd55dc51c06ec6b905bbf64ebab8e913aed43> |
 | ANGLE (`EGL`, `GLESv2`) | BSD-3-Clause | <https://github.com/utmapp/WebKit> |
 | libepoxy | MIT | <https://github.com/utmapp/libepoxy> |
 | Vulkan Loader | Apache-2.0 | <https://github.com/KhronosGroup/Vulkan-Loader> |
