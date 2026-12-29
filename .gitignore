@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+.cache/
+dist/
+Engine/3d*/
+Engine/okno-net
+Engine/qemu-system-aarch64
+*.app/
+*.zip
+*.dmg
+_dxmt.log

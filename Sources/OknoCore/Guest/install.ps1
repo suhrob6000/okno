@@ -1,0 +1,103 @@
+# Ставит драйверы и агент Okno. Запускается сам: при первом входе в Windows,
+# а с ключом -AgentOnly — службой OknoUpdate, когда на диске Okno новая версия.
+param([switch]$AgentOnly)
+$ErrorActionPreference = 'Continue'
+$target = Join-Path $env:ProgramFiles 'Okno'
+New-Item -ItemType Directory -Force $target | Out-Null
+Start-Transcript (Join-Path $target 'install.log') | Out-Null
+
+if (-not $AgentOnly) {
+    foreach ($drive in [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.DriveType -eq 'CDRom' }) {
+        foreach ($name in 'NetKVM', 'viogpudo', 'Balloon', 'vioserial') {
+            $folder = Join-Path $drive.RootDirectory "$name\w11\ARM64"
+            if (Test-Path $folder) {
+                pnputil /add-driver "$folder\*.inf" /install
+                if ($name -eq 'viogpudo') { New-Item -Force (Join-Path $target 'gpu.ok') | Out-Null }
+            }
+        }
+    }
+    # Максимальная производительность, без гибернации.
+    powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+    powercfg /h off
+    powercfg /change monitor-timeout-ac 0
+    powercfg /change standby-timeout-ac 0
+}
+
+# Драйвер видеокарты с 3D (подписан Microsoft). Лежит на диске, только когда Okno запустил движок с 3D.
+$inf = Join-Path $PSScriptRoot 'gpu3d\viogpu3d.inf'
+# Если 3D в Okno выключили, драйвер убираем: без этого движка он показывает чёрный экран.
+$oem = @(Get-ChildItem "$env:SystemRoot\INF\oem*.inf" | Where-Object { Select-String -Path $_.FullName -Pattern 'VioGpu3D_Inst' -SimpleMatch -Quiet })
+$gpuChanged = (Test-Path $inf) -ne ($oem.Count -gt 0)
+if (Test-Path $inf) { pnputil /add-driver $inf /install }
+else {
+    foreach ($file in $oem) { pnputil /delete-driver $file.Name /uninstall /force }
+    if ($oem.Count) { pnputil /scan-devices }
+}
+
+# Аппаратный курсор: указатель рисует macOS, поэтому он не отстаёт от руки. Действует после перезагрузки.
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+    Where-Object { $null -ne $_.GetValue('HWCursor') } | ForEach-Object { Set-ItemProperty $_.PSPath HWCursor 1 }
+
+# Документы Office открываются на Mac, без вопроса «Выберите приложение» при каждом обновлении агента.
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+if (-not (Test-Path $policy)) { New-Item -Force $policy | Out-Null }
+Set-ItemProperty $policy NoNewAppAlert 1 -Type DWord
+
+# Отключённый драйвер папок Parallels не должен перехватывать адреса \\Mac.
+$order = 'HKLM:\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order'
+if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\prl_fs' -ErrorAction SilentlyContinue).Start -eq 4) {
+    $names = (Get-ItemProperty $order).ProviderOrder -split ',' | Where-Object { $_ -ne 'prl_fs' }
+    Set-ItemProperty $order ProviderOrder ($names -join ',')
+}
+
+# Имя Mac для общих папок: \\Mac\Home.
+$hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
+if (-not (Select-String -Path $hosts -Pattern '^\s*10\.0\.2\.4\s+Mac\b' -Quiet)) {
+    Add-Content -Path $hosts -Value "`r`n10.0.2.4 Mac # Okno" -Encoding ASCII
+}
+
+# «Принтер Mac»: Windows делает PDF встроенным драйвером и отдаёт его агенту, печатает macOS.
+try {
+    Start-Service Spooler -ErrorAction Stop
+    if (-not (Get-PrinterPort -Name 'OknoMac' -ErrorAction SilentlyContinue)) {
+        Add-PrinterPort -Name 'OknoMac' -PrinterHostAddress '127.0.0.1' -PortNumber 47812 -ErrorAction Stop
+    }
+    if (-not (Get-Printer -Name 'Принтер Mac' -ErrorAction SilentlyContinue)) {
+        Add-Printer -Name 'Принтер Mac' -DriverName 'Microsoft Print To PDF' -PortName 'OknoMac' -ErrorAction Stop
+    }
+} catch { Write-Output "Принтер Mac не добавлен: $_" }
+
+if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'config.json') $target -Force }
+$csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework*\v4.0.30319\csc.exe" | Sort-Object { $_.FullName -notmatch 'Arm64' } | Select-Object -First 1
+$exe = Join-Path $target 'OknoAgent.exe'
+$new = Join-Path $target 'OknoAgent.new.exe'
+Remove-Item $new -Force -ErrorAction SilentlyContinue
+$source = Join-Path $PSScriptRoot 'OknoAgent.cs'
+$common = '/nologo', '/codepage:65001', '/target:winexe', '/optimize+', "/out:$new", '/r:System.Web.Extensions.dll', '/r:System.Windows.Forms.dll', '/r:System.ServiceProcess.dll', '/r:System.Drawing.dll',
+    "/lib:$($csc.DirectoryName)\WPF", '/r:UIAutomationClient.dll', '/r:UIAutomationTypes.dll', '/r:WindowsBase.dll'
+# Уведомления Windows доступны через WinRT. Если сборка с ним не удалась, агент работает без них.
+$meta = "$env:WINDIR\System32\WinMetadata"
+$winrt = '/define:WINRT', '/r:System.Runtime.dll', '/r:System.Runtime.WindowsRuntime.dll', '/r:System.Runtime.InteropServices.WindowsRuntime.dll', '/r:System.Threading.Tasks.dll',
+    "/r:$meta\Windows.UI.winmd", "/r:$meta\Windows.Foundation.winmd", "/r:$meta\Windows.ApplicationModel.winmd", "/r:$meta\Windows.Data.winmd"
+& $csc.FullName $common $winrt $source
+if (-not (Test-Path $new)) { & $csc.FullName $common $source }
+if (Test-Path $new) {
+    # Работающий файл нельзя перезаписать, но можно переименовать: прежний агент заметит замену и перезапустится.
+    if (Test-Path $exe) { Move-Item $exe (Join-Path $target ("old-" + [Guid]::NewGuid() + ".exe")) -Force }
+    Move-Item $new $exe -Force
+    Get-ChildItem $target -Filter 'old-*.exe' | Remove-Item -Force -ErrorAction SilentlyContinue
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'OknoAgent' "`"$exe`""
+    if (-not (Get-Service OknoUpdate -ErrorAction SilentlyContinue)) {
+        New-Service -Name OknoUpdate -DisplayName 'Okno: обновление агента' -BinaryPathName "`"$exe`" /service" -StartupType Automatic
+    }
+    # Сверка часов с Mac после паузы и сна.
+    if (-not (Get-Service OknoTime -ErrorAction SilentlyContinue)) {
+        New-Service -Name OknoTime -DisplayName 'Okno: сверка часов с Mac' -BinaryPathName "`"$exe`" /time" -StartupType Automatic
+    }
+    Restart-Service OknoTime -Force
+    if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'version.txt') $target -Force }
+    if (-not $AgentOnly) { Start-Process explorer.exe "`"$exe`"" }   # через explorer: без прав администратора
+}
+# Драйвер, сменённый на ходу, работает не полностью. Это начало загрузки: терять ещё нечего.
+if ($AgentOnly -and $gpuChanged) { shutdown /r /t 3 /c "Okno: сменился драйвер видеокарты" }
+Stop-Transcript | Out-Null

@@ -1,0 +1,417 @@
+import AppKit
+import IOSurface
+import Metal
+import MetalPerformanceShaders
+import QuartzCore
+import OknoCore
+
+/// Кадровый буфер гостя в текстуре Metal. Пишет поток экрана, читает главный поток.
+final class Framebuffer: @unchecked Sendable {
+    let device: MTLDevice
+    /// Одна очередь на копирование и показ: команды в ней выполняются по порядку, поэтому кадр не рвётся.
+    let queue: MTLCommandQueue
+    private let lock = NSLock()
+    private var current: MTLTexture?
+    private var source: MTLTexture?   // поверхность движка с 3D
+    private var whole = true
+
+    init() {
+        device = MTLCreateSystemDefaultDevice()!
+        queue = device.makeCommandQueue()!
+    }
+
+    func attach(_ surface: IOSurfaceRef, _ width: Int, _ height: Int) {
+        let format: MTLPixelFormat = IOSurfaceGetPixelFormat(surface) == 0x5247_4241 ? .rgba8Unorm : .bgra8Unorm
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
+        d.storageMode = .shared
+        let new = device.makeTexture(descriptor: d, iosurface: surface, plane: 0)
+        lock.withLock {
+            source = new
+            whole = true
+            if current?.width != width || current?.height != height || current?.pixelFormat != format { current = device.makeTexture(descriptor: d) }
+        }
+    }
+
+    /// Копирует изменившуюся часть на видеокарте; done — поверхность свободна, shown — кадр готов.
+    func blit(_ x: Int, _ y: Int, _ w: Int, _ h: Int, done: @escaping @Sendable () -> Void, shown: @escaping @Sendable () -> Void) {
+        let (from, to, all) = lock.withLock { () -> (MTLTexture?, MTLTexture?, Bool) in let a = whole; whole = false; return (source, current, a) }
+        guard let from, let to, let buffer = queue.makeCommandBuffer(), let encoder = buffer.makeBlitCommandEncoder() else { done(); return }
+        let left = all ? 0 : min(max(0, x), from.width), top = all ? 0 : min(max(0, y), from.height)
+        let size = MTLSize(width: all ? from.width : min(w, from.width - left), height: all ? from.height : min(h, from.height - top), depth: 1)
+        if size.width > 0, size.height > 0 {
+            encoder.copy(from: from, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: left, y: top, z: 0), sourceSize: size,
+                         to: to, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: left, y: top, z: 0))
+        }
+        encoder.endEncoding()
+        buffer.addCompletedHandler { _ in done() }
+        buffer.commit()
+        shown()
+    }
+
+    var texture: MTLTexture? { lock.withLock { current } }
+
+    func resize(_ width: Int, _ height: Int) {
+        guard width > 0, height > 0 else { return }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        d.storageMode = .shared
+        let new = device.makeTexture(descriptor: d)
+        lock.withLock { current = new }
+    }
+
+    func write(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ p: UnsafeRawPointer) {
+        texture?.replace(region: MTLRegionMake2D(x, y, w, h), mipmapLevel: 0, withBytes: p, bytesPerRow: w * 4)
+    }
+
+    func copy(_ fromX: Int, _ fromY: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int) {
+        guard let texture else { return }
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        texture.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(fromX, fromY, w, h), mipmapLevel: 0)
+        write(x, y, w, h, bytes)
+    }
+
+    /// Кадр читается через видеокарту: у текстуры, в которую она пишет, процессор видит мусор.
+    func snapshot(maxWidth: Int = .max) -> CGImage? {
+        guard let texture, let buffer = queue.makeCommandBuffer() else { return nil }
+        var from = texture
+        if texture.width > maxWidth {
+            let h = max(1, texture.height * maxWidth / texture.width)
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: texture.pixelFormat, width: maxWidth, height: h, mipmapped: false)
+            d.storageMode = .private
+            d.usage = [.shaderRead, .shaderWrite]
+            guard let small = device.makeTexture(descriptor: d) else { return nil }
+            MPSImageBilinearScale(device: device).encode(commandBuffer: buffer, sourceTexture: texture, destinationTexture: small)
+            from = small
+        }
+        let w = from.width, h = from.height
+        guard let bytes = device.makeBuffer(length: w * h * 4, options: .storageModeShared), let encoder = buffer.makeBlitCommandEncoder() else { return nil }
+        encoder.copy(from: from, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: MTLSize(width: w, height: h, depth: 1),
+                     to: bytes, destinationOffset: 0, destinationBytesPerRow: w * 4, destinationBytesPerImage: w * h * 4)
+        encoder.endEncoding()
+        buffer.commit()
+        buffer.waitUntilCompleted()
+        var data = Data(bytes: bytes.contents(), count: w * h * 4)
+        if from.pixelFormat == .rgba8Unorm {
+            data.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+                for i in stride(from: 0, to: p.count, by: 4) { p.swapAt(i, i + 2) }
+            }
+        }
+        return Self.image(data, w, h, alpha: .noneSkipFirst)
+    }
+
+    static func image(_ data: Data, _ w: Int, _ h: Int, alpha: CGImageAlphaInfo) -> CGImage? {
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                       bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+}
+
+final class DisplayView: NSView {
+    let framebuffer: Framebuffer
+    var client: GuestDisplay?
+    var commandIsControl = true
+    var dropFiles: ([URL]) -> Void = { _ in }
+    /// Одно окно Windows в пикселях её экрана: outer — что занимает вид, rect — видимая часть; nil — весь экран.
+    struct Crop: Equatable { var outer: CGRect, rect: CGRect, rounded: Bool }
+    var crop: Crop?
+    /// Точка Windows под точкой экрана Mac. В Coherence окно едет под указателем, поэтому считаем от экрана, а не от окна.
+    var locate: ((NSPoint) -> CGPoint?)?
+    /// Попадает ли точка экрана Mac в какое-нибудь окно Windows.
+    var hits: ((NSPoint) -> Bool)?
+    /// Все кнопки мыши отпущены.
+    var released: () -> Void = {}
+    private var hovered = false
+    var scale: CGFloat = 1
+    /// Человек работает мышью или клавиатурой в Windows.
+    var used: () -> Void = {}
+
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private var buttons: UInt8 = 0
+    private var pressed: [UInt16: UInt32] = [:]
+    private var scrollRest = CGPoint.zero
+    private(set) var cursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+    var isDragging: Bool { buttons != 0 }
+    /// Указатель с зажатой кнопкой ушёл за пределы Windows: возможно, тащат файл.
+    var draggedOut: () -> Void = {}
+    private var offeredDrag = false
+    private var lastDrag: NSEvent?
+
+    private static var ready: MTLRenderPipelineState?   // меню открываются часто, шейдер собираем один раз
+    private static let shader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct V { float4 position [[position]]; float2 uv; };
+    struct U { float2 origin; float2 size; float2 guest; float2 from; float2 area; float4 rect; float radius; int masked; };
+    vertex V vert(uint i [[vertex_id]], constant U &u [[buffer(0)]]) {
+        float2 p = float2(i & 1, i >> 1);
+        V o; o.uv = (u.from + p * u.area) / u.guest; o.position = float4(u.origin + p * u.size, 0, 1); return o;
+    }
+    fragment float4 frag(V in [[stage_in]], constant U &u [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+        constexpr sampler s(filter::linear);
+        float a = 1;
+        if (u.masked) {
+            float2 p = in.uv * u.guest, half_ = u.rect.zw * .5;
+            float r = min(u.radius, min(half_.x, half_.y));
+            float2 q = abs(p - u.rect.xy - half_) - half_ + r;
+            a = clamp(.5 - (length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r), 0.0, 1.0);
+            if (any(p < 0) || any(p > u.guest)) a = 0;   // часть окна за краем экрана Windows
+        }
+        return float4(t.sample(s, in.uv).rgb * a, a);
+    }
+    """
+    private struct Uniforms {
+        var origin: SIMD2<Float>, size: SIMD2<Float>, guest: SIMD2<Float>, from: SIMD2<Float>, area: SIMD2<Float>
+        var rect: SIMD4<Float>, radius: Float, masked: Int32
+    }
+
+    init(framebuffer: Framebuffer, single: Bool = false) throws {
+        self.framebuffer = framebuffer
+        let device = framebuffer.device
+        queue = framebuffer.queue
+        if let ready = Self.ready, ready.device === device { pipeline = ready } else {
+            let library = try device.makeLibrary(source: Self.shader, options: nil)
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = library.makeFunction(name: "vert")
+            d.fragmentFunction = library.makeFunction(name: "frag")
+            d.colorAttachments[0].pixelFormat = .bgra8Unorm
+            pipeline = try device.makeRenderPipelineState(descriptor: d)
+            Self.ready = pipeline
+        }
+        super.init(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        registerForDraggedTypes([.fileURL])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, single ? .activeAlways : .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func makeBackingLayer() -> CALayer {
+        let l = CAMetalLayer()
+        l.device = framebuffer.device
+        l.pixelFormat = .bgra8Unorm
+        l.framebufferOnly = true
+        l.allowsNextDrawableTimeout = true
+        l.maximumDrawableCount = 3
+        return l
+    }
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // MARK: Рисование
+
+    private var guestSize: CGSize? { framebuffer.texture.map { CGSize(width: $0.width, height: $0.height) } }
+
+    /// Область экрана гостя внутри вида с сохранением пропорций.
+    var contentRect: CGRect {
+        if crop != nil { return bounds }
+        guard let g = guestSize, bounds.width > 0, bounds.height > 0 else { return bounds }
+        let k = min(bounds.width / g.width, bounds.height / g.height)
+        let size = CGSize(width: g.width * k, height: g.height * k)
+        return CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
+    }
+
+    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); render() }
+    override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); render() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); render() }
+
+    /// Рисуем не чаще обновления монитора: ожидание экрана не должно задерживать мышь.
+    private var link: CADisplayLink?
+    private var needsRender = false
+    private var idleFrames = 0
+    func setNeedsRender() {
+        needsRender = true
+        idleFrames = 0
+        if link == nil {
+            link = displayLink(target: self, selector: #selector(tick))
+            link?.add(to: .main, forMode: .common)
+        }
+        link?.isPaused = false
+    }
+    @objc private func tick() {
+        if needsRender { needsRender = false; render() }
+        else { idleFrames += 1; if idleFrames > 30 { link?.isPaused = true } }
+    }
+    func stop() { link?.invalidate(); link = nil }
+
+    /// now — показать вместе с переменой размера и места окна.
+    func render(now: Bool = false) {
+        guard let window, window.isVisible, !window.isMiniaturized, let layer = layer as? CAMetalLayer, let texture = framebuffer.texture,
+              bounds.width > 0, bounds.height > 0 else { return }
+        let factor = window.backingScaleFactor
+        layer.contentsScale = factor
+        layer.isOpaque = crop == nil
+        let size = CGSize(width: (bounds.width * factor).rounded(), height: (bounds.height * factor).rounded())
+        if layer.drawableSize != size { layer.drawableSize = size }
+        layer.presentsWithTransaction = now
+        guard let drawable = layer.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: crop == nil ? 1 : 0)
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        let r = contentRect, whole = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
+        let outer = crop?.outer ?? whole, rect = crop?.rect ?? whole
+        func pair(_ x: CGFloat, _ y: CGFloat) -> SIMD2<Float> { [Float(x), Float(y)] }
+        var u = Uniforms(origin: pair(r.minX / bounds.width * 2 - 1, 1 - r.minY / bounds.height * 2),
+                         size: pair(r.width / bounds.width * 2, -r.height / bounds.height * 2),
+                         guest: pair(whole.width, whole.height), from: pair(outer.minX, outer.minY), area: pair(outer.width, outer.height),
+                         rect: [Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height)],
+                         radius: crop?.rounded == true ? Float(8 * scale) : 0, masked: crop == nil ? 0 : 1)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+        if now {
+            buffer.commit()
+            buffer.waitUntilScheduled()
+            drawable.present()
+        } else {
+            buffer.present(drawable)
+            buffer.commit()
+        }
+    }
+
+    // MARK: Мышь
+
+    private func guestPoint(_ p: CGPoint) -> CGPoint? {
+        guard let g = guestSize else { return nil }
+        let r = contentRect
+        guard r.width > 0, r.height > 0 else { return nil }
+        return CGPoint(x: min(max(0, (p.x - r.minX) / r.width * g.width), g.width - 1),
+                       y: min(max(0, (p.y - r.minY) / r.height * g.height), g.height - 1))
+    }
+
+    private func sendPointer(_ event: NSEvent, extra: UInt8 = 0) {
+        used()
+        let at = locate == nil ? guestPoint(convert(event.locationInWindow, from: nil)) : locate?(Self.onScreen(event))
+        guard let p = at else { return }
+        client?.pointer(x: Int(p.x), y: Int(p.y), buttons: buttons | extra)
+    }
+    /// Место события на экране: окно могло сдвинуться, пока событие ждало очереди.
+    private static func onScreen(_ e: NSEvent) -> NSPoint {
+        if let p = e.cgEvent?.location, let main = NSScreen.screens.first { return NSPoint(x: p.x, y: main.frame.maxY - p.y) }
+        return e.window?.convertPoint(toScreen: e.locationInWindow) ?? NSEvent.mouseLocation
+    }
+    private func button(_ event: NSEvent, _ bit: UInt8, down: Bool) {
+        if down { window?.makeFirstResponder(self); buttons |= bit } else { buttons &= ~bit }
+        sendPointer(event)
+        if !down, buttons == 0 { released() }
+    }
+    override func mouseDown(with e: NSEvent) { button(e, 1, down: true) }
+    override func mouseUp(with e: NSEvent) { button(e, 1, down: false) }
+    override func rightMouseDown(with e: NSEvent) { button(e, 4, down: true) }
+    override func rightMouseUp(with e: NSEvent) { button(e, 4, down: false) }
+    override func otherMouseDown(with e: NSEvent) { button(e, 2, down: true) }
+    override func otherMouseUp(with e: NSEvent) { button(e, 2, down: false) }
+    override func mouseMoved(with e: NSEvent) { cursor.set(); sendPointer(e) }
+    override func mouseDragged(with e: NSEvent) {
+        lastDrag = e
+        sendPointer(e)
+        let outside = hits.map { !$0(Self.onScreen(e)) } ?? !bounds.contains(convert(e.locationInWindow, from: nil))
+        if !outside { offeredDrag = false } else if !offeredDrag, buttons == 1 { offeredDrag = true; draggedOut() }
+    }
+    /// Продолжает перетаскивание, начатое в Windows, средствами macOS.
+    func continueDrag(_ files: [DragExport.Item], source: DragExport) {
+        guard buttons & 1 != 0, let event = lastDrag, NSEvent.pressedMouseButtons & 1 != 0 else { return }
+        buttons = 0
+        sendPointer(event)
+        beginDraggingSession(with: source.items(files, at: convert(event.locationInWindow, from: nil)), event: event, source: source)
+    }
+    override func rightMouseDragged(with e: NSEvent) { sendPointer(e) }
+    override func otherMouseDragged(with e: NSEvent) { sendPointer(e) }
+    override func mouseEntered(with e: NSEvent) { hovered = true; cursor.set() }
+    override func mouseExited(with e: NSEvent) { hovered = false; NSCursor.arrow.set() }
+
+    override func scrollWheel(with e: NSEvent) {
+        let step: CGFloat = e.hasPreciseScrollingDeltas ? 24 : 1
+        scrollRest.x += e.scrollingDeltaX; scrollRest.y += e.scrollingDeltaY
+        func drain(_ rest: inout CGFloat, _ positive: UInt8, _ negative: UInt8) {
+            var limit = 8
+            while abs(rest) >= step, limit > 0 {
+                let bit = rest > 0 ? positive : negative
+                sendPointer(e, extra: bit); sendPointer(e)
+                rest -= rest > 0 ? step : -step
+                limit -= 1
+            }
+        }
+        drain(&scrollRest.y, 8, 16)
+        drain(&scrollRest.x, 32, 64)
+        if e.phase == .ended || e.phase == .cancelled { scrollRest = .zero }
+    }
+
+    func setCursor(_ c: RFBClient.Cursor) {
+        let image: NSImage
+        if c.width * c.height > 0, let cg = Framebuffer.image(c.bgra, c.width, c.height, alpha: c.premultiplied ? .premultipliedFirst : .first) {
+            image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(c.width) / scale, height: CGFloat(c.height) / scale))
+        } else { image = NSImage(size: NSSize(width: 1, height: 1)) }
+        setCursor(NSCursor(image: image, hotSpot: NSPoint(x: CGFloat(c.hotX) / scale, y: CGFloat(c.hotY) / scale)))
+    }
+    func setCursor(_ new: NSCursor) {
+        cursor = new
+        guard let window else { return }
+        if crop == nil ? window.isKeyWindow && bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) : hovered { cursor.set() }
+    }
+
+    // MARK: Клавиатура
+
+    private func code(_ key: UInt16) -> UInt32? {
+        key == 55 ? (commandIsControl ? KeyMap.leftControl : KeyMap.windows) : KeyMap.table[key]
+    }
+    override func keyDown(with e: NSEvent) {
+        used()
+        guard let code = code(e.keyCode) else { return }
+        pressed[e.keyCode] = code
+        client?.key(code, down: true)
+    }
+    override func keyUp(with e: NSEvent) {
+        guard let code = pressed.removeValue(forKey: e.keyCode) else { return }
+        client?.key(code, down: false)
+    }
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        guard window?.firstResponder === self, e.type == .keyDown, e.modifierFlags.contains(.command) else { return false }
+        // ⌃⌘ оставляем командам Okno.
+        if e.modifierFlags.contains(.control) { return false }
+        used()
+        guard let code = code(e.keyCode) else { return false }
+        // macOS не присылает keyUp при зажатой ⌘, поэтому отпускаем сразу.
+        client?.key(code, down: true)
+        client?.key(code, down: false)
+        return true
+    }
+    override func flagsChanged(with e: NSEvent) {
+        guard let code = code(e.keyCode) else { return }
+        if e.keyCode == 57 { client?.key(code, down: true); client?.key(code, down: false); return }
+        if let old = pressed.removeValue(forKey: e.keyCode) { client?.key(old, down: false); return }
+        // Отпускание могло случиться, пока окно было неактивно: нажатие засчитываем только с флагом.
+        let flag: NSEvent.ModifierFlags = switch e.keyCode {
+        case 54, 55: .command
+        case 56, 60: .shift
+        case 58, 61: .option
+        default: .control
+        }
+        guard e.modifierFlags.contains(flag) else { return }
+        pressed[e.keyCode] = code
+        client?.key(code, down: true)
+    }
+    func releaseKeys() {
+        pressed.values.forEach { client?.key($0, down: false) }
+        pressed.removeAll()
+        buttons = 0
+    }
+
+    // MARK: Перетаскивание файлов
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        dropFiles(urls)
+        return !urls.isEmpty
+    }
+}

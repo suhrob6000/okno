@@ -1,0 +1,116 @@
+import CryptoKit
+import Foundation
+
+/// Файл ответов: выбор языка, лицензии, редакции и диска остаётся за пользователем.
+/// Он лишь отключает проверки Secure Boot/TPM, которых в прошивке QEMU нет, и ставит сетевой драйвер.
+public enum AnswerFile {
+    public static func xml(hasDrivers: Bool) -> String {
+        let checks = ["BypassTPMCheck", "BypassSecureBootCheck"].enumerated().map { i, key in
+            command(i + 1, "reg add HKLM\\SYSTEM\\Setup\\LabConfig /v \(key) /t REG_DWORD /d 1 /f")
+        }.joined()
+        // Без сетевого драйвера первичная настройка Windows иначе не даст продолжить.
+        let specialize = hasDrivers
+            ? "cmd /c for %d in (D E F G H I J) do if exist %d:\\NetKVM\\w11\\ARM64 pnputil /add-driver %d:\\NetKVM\\w11\\ARM64\\*.inf /install"
+            : "reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f"
+        return """
+        <?xml version="1.0" encoding="utf-8"?>
+        <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <settings pass="windowsPE">
+            <component name="Microsoft-Windows-Setup" \(attributes)>
+              <UserData>
+                <ProductKey><Key>00000-00000-00000-00000-00000</Key><WillShowUI>Always</WillShowUI></ProductKey>
+                <AcceptEula>false</AcceptEula>
+              </UserData>
+              <RunSynchronous>\(checks)</RunSynchronous>
+            </component>
+          </settings>
+          <settings pass="specialize">
+            <component name="Microsoft-Windows-Deployment" \(attributes)>
+              <RunSynchronous>\(command(1, specialize))</RunSynchronous>
+            </component>
+          </settings>
+          <settings pass="oobeSystem">
+            <component name="Microsoft-Windows-Shell-Setup" \(attributes)>
+              <FirstLogonCommands>
+                <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd /c for %d in (D E F G H I J) do if exist %d:\\okno\\install.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %d:\\okno\\install.ps1</CommandLine></SynchronousCommand>
+              </FirstLogonCommands>
+            </component>
+          </settings>
+        </unattend>
+        """
+    }
+
+    private static let attributes = #"processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS""#
+
+    private static func command(_ order: Int, _ path: String) -> String {
+        "<RunSynchronousCommand wcm:action=\"add\"><Order>\(order)</Order><Path>\(path)</Path></RunSynchronousCommand>"
+    }
+
+    /// Внутри .app файлы лежат в Resources/Guest, при запуске из исходников берутся рядом с кодом.
+    static var guestFolder: URL? {
+        var places = [Bundle.main.resourceURL?.appendingPathComponent("Guest")].compactMap { $0 }
+        #if DEBUG
+        places.append(URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Guest"))
+        #endif
+        return places
+            .first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("OknoAgent.cs").path) }
+    }
+
+    /// Пересобирает диск с агентом, если он изменился: Windows увидит новую версию и обновит агент.
+    public static func refresh(for vm: VMConfig, paths: VMPaths, gpu: URL? = nil) throws {
+        let stamp = try version(gpu) + " \(vm.driversISO != nil) \(vm.token)"
+        let fm = FileManager.default
+        if fm.fileExists(atPath: paths.answerISO.path),
+           (try? String(contentsOf: paths.answerVersion, encoding: .utf8)) == stamp { return }
+        let new = paths.folder.appendingPathComponent("answer-new.iso")
+        try? fm.removeItem(at: new)
+        try buildISO(at: new, hasDrivers: vm.driversISO != nil, token: vm.token, gpu: gpu)
+        try? fm.removeItem(at: paths.answerISO)
+        try fm.moveItem(at: new, to: paths.answerISO)
+        try stamp.write(to: paths.answerVersion, atomically: true, encoding: .utf8)
+    }
+
+    static func version(_ gpu: URL? = nil) throws -> String {
+        guard let guest = guestFolder else { throw OknoError("В приложении нет файлов агента Windows") }
+        var hash = SHA256()
+        for name in guestFiles { hash.update(data: try Data(contentsOf: guest.appendingPathComponent(name))) }
+        if let gpu { hash.update(data: try Data(contentsOf: gpu.appendingPathComponent("viogpu3d.inf"))) }
+        return hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+    private static let guestFiles = ["OknoAgent.cs", "install.ps1"]
+
+    public static func buildISO(at url: URL, hasDrivers: Bool, token: String, gpu: URL? = nil) throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try xml(hasDrivers: hasDrivers)
+            .write(to: dir.appendingPathComponent("autounattend.xml"), atomically: true, encoding: .utf8)
+        let tools = dir.appendingPathComponent("okno")
+        try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+        guard let guest = guestFolder else { throw OknoError("В приложении нет файлов агента Windows") }
+        for name in guestFiles {
+            // BOM нужен, чтобы PowerShell 5 прочитал кириллицу как UTF-8.
+            let body = try Data(contentsOf: guest.appendingPathComponent(name))
+            try (Data([0xef, 0xbb, 0xbf]) + body).write(to: tools.appendingPathComponent(name))
+        }
+        if let gpu { try fm.copyItem(at: gpu, to: tools.appendingPathComponent("gpu3d")) }
+        try JSONSerialization.data(withJSONObject: ["token": token, "port": Int(AgentServer.defaultPort)])
+            .write(to: tools.appendingPathComponent("config.json"))
+        try version(gpu).write(to: tools.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
+        try Shell.run("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", "OKNO", "-o", url.path, dir.path])
+    }
+}
+
+public enum ISOCheck {
+    /// true, если образ содержит загрузчик для ARM64.
+    public static func isARM64(_ path: String) throws -> Bool {
+        let fm = FileManager.default
+        let mount = fm.temporaryDirectory.appendingPathComponent("okno-\(UUID().uuidString)")
+        try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: mount) }
+        try Shell.run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint", mount.path, path])
+        defer { _ = try? Shell.run("/usr/bin/hdiutil", ["detach", "-force", mount.path]) }
+        return fm.fileExists(atPath: mount.appendingPathComponent("efi/boot/bootaa64.efi").path)
+    }
+}
