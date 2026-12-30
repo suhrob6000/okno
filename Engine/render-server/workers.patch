@@ -1,0 +1,15 @@
+diff --git a/server/render_server.c b/server/render_server.c
+--- a/server/render_server.c
++++ b/server/render_server.c
+@@ -14,7 +14,10 @@
+ #include "render_context.h"
+ #include "render_worker.h"
+ 
+-#define RENDER_SERVER_MAX_WORKER_COUNT 256
++/* Every program in the guest takes two or three contexts, one worker process
++ * each.  Past the limit a new window stays blank until its program gives up
++ * on the GPU, so leave plenty of room; macOS allows 2666 processes per user. */
++#define RENDER_SERVER_MAX_WORKER_COUNT 1024
+ 
+ enum render_server_poll_type {
+    RENDER_SERVER_POLL_SOCKET = 0,

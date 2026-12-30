@@ -5,6 +5,35 @@ import MetalPerformanceShaders
 import QuartzCore
 import OknoCore
 
+/// Только для проверок (OKNO_PACE — файл): сколько кадров показано и сколько прошло от кадра Windows до экрана.
+final class FramePace: @unchecked Sendable {
+    static let shared = ProcessInfo.processInfo.environment["OKNO_PACE"].map(FramePace.init)
+    private let lock = NSLock(), path: String
+    private var arrived: CFTimeInterval?, came = 0, area = 0.0, waits: [Double] = [], copies: [Double] = [], since = CACurrentMediaTime()
+    private init(_ path: String) { self.path = path }
+    func frame(_ part: Double) { lock.withLock { came += 1; area += part; if arrived == nil { arrived = CACurrentMediaTime() } } }
+    func copied(_ seconds: Double) { lock.withLock { copies.append(seconds) } }
+    func rendering(_ drawable: CAMetalDrawable) {
+        guard let start = lock.withLock({ () -> CFTimeInterval? in defer { arrived = nil }; return arrived }) else { return }
+        drawable.addPresentedHandler { [self] d in if d.presentedTime > 0 { shown(d.presentedTime - start) } }
+    }
+    private func shown(_ wait: Double) {
+        let line: String? = lock.withLock {
+            waits.append(wait)
+            let now = CACurrentMediaTime(), time = now - since
+            guard time >= 2 else { return nil }
+            defer { came = 0; area = 0; waits = []; copies = []; since = now }
+            let w = waits.sorted(), c = copies.reduce(0, +) / Double(max(1, copies.count))
+            return String(format: "%.0f came %.1f shown %.1f fps, wait median %.1f p95 %.1f ms, part %.2f, copy %.2f ms\n", Date().timeIntervalSince1970,
+                          Double(came) / time, Double(w.count) / time, w[w.count / 2] * 1000, w[w.count * 95 / 100] * 1000, area / Double(max(1, came)), c * 1000)
+        }
+        guard let line else { return }
+        if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+        guard let file = FileHandle(forWritingAtPath: path) else { return }
+        file.seekToEndOfFile(); file.write(Data(line.utf8)); try? file.close()
+    }
+}
+
 /// Кадровый буфер гостя в текстуре Metal. Пишет поток экрана, читает главный поток.
 final class Framebuffer: @unchecked Sendable {
     let device: MTLDevice
@@ -43,7 +72,8 @@ final class Framebuffer: @unchecked Sendable {
                          to: to, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: left, y: top, z: 0))
         }
         encoder.endEncoding()
-        buffer.addCompletedHandler { _ in done() }
+        FramePace.shared?.frame(Double(size.width * size.height) / Double(max(1, from.width * from.height)))
+        buffer.addCompletedHandler { b in done(); FramePace.shared?.copied(b.gpuEndTime - b.gpuStartTime) }
         buffer.commit()
         shown()
     }
@@ -192,6 +222,7 @@ final class DisplayView: NSView {
 
     init(framebuffer: Framebuffer, single: Bool = false) throws {
         self.framebuffer = framebuffer
+        queued = single ? 3 : 2
         let device = framebuffer.device
         queue = framebuffer.queue
         if let ready = Self.ready, ready.device === device { pipeline = ready } else {
@@ -211,13 +242,18 @@ final class DisplayView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Весь экран: третий кадр только стоял бы в очереди, при движении это лишние 5–10 мс.
+    /// Отдельное окно Windows: кадр, показанный вместе с новым размером, занят до конца этой перемены.
+    /// Двух тогда не хватает, и Okno замирает на секунду в ожидании свободного.
+    private let queued: Int
+
     override func makeBackingLayer() -> CALayer {
         let l = CAMetalLayer()
         l.device = framebuffer.device
         l.pixelFormat = .bgra8Unorm
         l.framebufferOnly = true
         l.allowsNextDrawableTimeout = true
-        l.maximumDrawableCount = 3
+        l.maximumDrawableCount = queued
         return l
     }
 
@@ -244,20 +280,21 @@ final class DisplayView: NSView {
 
     /// Рисуем не чаще обновления монитора: ожидание экрана не должно задерживать мышь.
     private var link: CADisplayLink?
-    private var needsRender = false
-    private var idleFrames = 0
+    private var pacer = FramePacer()
     func setNeedsRender() {
-        needsRender = true
-        idleFrames = 0
         if link == nil {
             link = displayLink(target: self, selector: #selector(tick))
             link?.add(to: .main, forMode: .common)
         }
         link?.isPaused = false
+        if pacer.frame() { render() }
     }
     @objc private func tick() {
-        if needsRender { needsRender = false; render() }
-        else { idleFrames += 1; if idleFrames > 30 { link?.isPaused = true } }
+        switch pacer.tick() {
+        case .draw: render()
+        case .wait: break
+        case .sleep: link?.isPaused = true
+        }
     }
     func stop() { link?.invalidate(); link = nil }
 
@@ -273,6 +310,8 @@ final class DisplayView: NSView {
         let size = CGSize(width: (bounds.width * factor).rounded(), height: (bounds.height * factor).rounded())
         if layer.drawableSize != size { layer.drawableSize = size }
         layer.presentsWithTransaction = now
+        let asked = CACurrentMediaTime()
+        defer { if CACurrentMediaTime() - asked > 0.1 { debugLog("render stalled \(Int((CACurrentMediaTime() - asked) * 1000)) ms") } }
         guard let drawable = layer.nextDrawable(), let buffer = queue.makeCommandBuffer() else { return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -280,11 +319,12 @@ final class DisplayView: NSView {
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: crop == nil ? 1 : 0)
         guard encode(texture, pass, buffer) else { return }
+        FramePace.shared?.rendering(drawable)
         if now {
             buffer.commit()
             buffer.waitUntilScheduled()
             drawable.present()
-            needsRender = false
+            pacer.drawn()
         } else {
             buffer.present(drawable)
             buffer.commit()

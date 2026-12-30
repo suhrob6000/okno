@@ -40,6 +40,7 @@ final class Store: ObservableObject {
             MainActor.assumeIsolated { self?.error = String(localized: "Связь с агентом Windows не работает: \(text)") }
         }
         Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pauseIdle() } }
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkGraphics() } }
         Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.snapshotDaily() } }
         let disks = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
@@ -521,6 +522,32 @@ final class Store: ObservableObject {
             if discard { temporary.insert(vm.id) } else { temporary.remove(vm.id) }
             snapshotDaily(vm)
         } catch { self.error = error.localizedDescription }
+    }
+
+    private var renderers: [UUID: RenderServerWatch] = [:]
+    /// Процесс, который рисует Windows, погиб: сам экран уже не оживёт, хотя Windows работает.
+    private func checkGraphics() {
+        for vm in vms {
+            guard let process = processes[vm.id], process.isRunning, sessions[vm.id]?.uses3D == true else { renderers[vm.id] = nil; continue }
+            guard let loss = renderers[vm.id, default: RenderServerWatch()].check(RenderServerWatch.state(under: process.processIdentifier)) else { continue }
+            debugLog("render-server lost: \(loss)")
+            switch loss {
+            case .desktop: sessions[vm.id]?.restartDesktop()
+            case .everything: Task { offerGraphicsRestart(vm) }
+            }
+        }
+    }
+    private func offerGraphicsRestart(_ vm: VMConfig) {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Экран «\(vm.name)» перестал обновляться")
+        alert.informativeText = String(localized: "Остановился процесс, который рисует Windows на видеокарте Mac. Вернуть картинку может только перезапуск машины. Windows получит обычную команду завершения работы, но несохранённые данные в программах могут пропасть.")
+        alert.addButton(withTitle: String(localized: "Перезапустить"))
+        alert.addButton(withTitle: String(localized: "Не сейчас"))
+        // Чужую работу не перебиваем: окно Okno подождёт, а о нём скажет уведомление.
+        if !NSApp.isActive { Toasts.shared.show(app: vm.name, texts: [alert.messageText, String(localized: "Откройте Okno, чтобы перезапустить машину.")], vm: vm.id) }
+        guard alert.runModal() == .alertFirstButtonReturn, processes[vm.id] != nil else { return }
+        restarting.insert(vm.id)
+        shutdown(vm)
     }
 
     private var restarting: Set<UUID> = []

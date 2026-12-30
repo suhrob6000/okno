@@ -72,7 +72,7 @@ Okno resumes interrupted downloads where they stopped and verifies the publisher
 ## Good to know
 
 - The app is young. Keep copies of important data.
-- Known issue: with 3D on, about one Explorer window in a hundred opens without its address bar and buttons. Open it again.
+- Known issue: with 3D on, an Explorer window very rarely opens without its address bar and buttons. Open it again.
 - The 3D driver for Windows is experimental. If the picture breaks, turn off "3D acceleration with Metal" in the machine's settings.
 - Apps for regular PCs (x64) run through the emulator built into Windows. Games with anti-cheat and apps with their own x64 drivers won't start.
 - In Coherence, the covered part of a window is refreshed about every 10 seconds, so Mission Control may lag slightly.

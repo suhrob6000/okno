@@ -247,6 +247,9 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         if !ended { report(String(localized: "Не удалось подключиться к экрану машины.")) }
     }
 
+    /// Рабочий стол Windows потерял видеокарту. Служба Okno перезапускает его, программы остаются открытыми.
+    func restartDesktop() { agent?.send(["t": "desktop"]) }
+
     private func newFrame() {
         frames += 1
         guard let guests else { view.setNeedsRender(); return }

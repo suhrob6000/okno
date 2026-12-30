@@ -142,6 +142,7 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("user32.dll")] public static extern void mouse_event(int flags, int x, int y, int data, IntPtr extra);
+    [DllImport("kernel32.dll")] public static extern int WTSGetActiveConsoleSessionId();
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int AssocQueryString(int flags, int kind, string name, string verb, StringBuilder result, ref int length);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SHGetFileInfo(string path, uint attributes, ref FileInfo2 info, int size, uint flags);
 }
@@ -151,12 +152,13 @@ static class Native
 class Clock : ServiceBase
 {
     public const string Service = "OknoTime";
-    public const int Sync = 200;
+    public const int Sync = 200, Desktop = 201;
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     public static double Drift(object milliseconds) { return (Epoch.AddMilliseconds(Convert.ToDouble(milliseconds)) - DateTime.UtcNow).TotalSeconds; }
 
     protected override void OnCustomCommand(int command)
     {
+        if (command == Desktop) { RestartDesktop(); return; }
         if (command != Sync) return;
         try
         {
@@ -177,6 +179,17 @@ class Clock : ServiceBase
             }
         }
         catch (Exception e) { EventLog.WriteEntry(e.ToString(), EventLogEntryType.Error); }
+    }
+
+    // Процесс Mac, рисовавший рабочий стол, погиб, и dwm.exe ждёт его вечно. Закрыть dwm.exe может только служба,
+    // новый Windows запускает сама, окна программ при этом остаются.
+    static void RestartDesktop()
+    {
+        int session = Native.WTSGetActiveConsoleSessionId();
+        foreach (var process in Process.GetProcessesByName("dwm"))
+            using (process)
+                try { if (process.SessionId == session) process.Kill(); }
+                catch (Exception e) { EventLog.WriteEntry(Service, e.ToString(), EventLogEntryType.Error); }
     }
 }
 
@@ -517,6 +530,9 @@ partial class Agent : ApplicationContext
             case "time":
                 if (Math.Abs(Clock.Drift(m["ms"])) < 2) break;
                 using (var service = new ServiceController(Clock.Service)) service.ExecuteCommand(Clock.Sync);
+                break;
+            case "desktop":
+                using (var service = new ServiceController(Clock.Service)) service.ExecuteCommand(Clock.Desktop);
                 break;
             case "launch": Open((string)m["path"]); break;
             case "open":

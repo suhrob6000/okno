@@ -574,3 +574,8 @@
 "Нажмите клавиши…" = "Press keys…";
 "Сочетания клавиш" = "Keyboard Shortcuts";
 "Coherence на всех мониторах" = "Coherence on all displays";
+"Экран «%@» перестал обновляться" = "The “%@” screen has stopped updating";
+"Остановился процесс, который рисует Windows на видеокарте Mac. Вернуть картинку может только перезапуск машины. Windows получит обычную команду завершения работы, но несохранённые данные в программах могут пропасть." = "The process that draws Windows on the Mac's graphics chip has stopped. Only restarting the machine can bring the picture back. Windows will be asked to shut down normally, but unsaved data in apps may be lost.";
+"Не сейчас" = "Not Now";
+"Перезапустить" = "Restart";
+"Откройте Okno, чтобы перезапустить машину." = "Open Okno to restart the machine.";
