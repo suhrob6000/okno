@@ -76,6 +76,48 @@ else {
 Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
     Where-Object { $null -ne $_.GetValue('HWCursor') } | ForEach-Object { Set-ItemProperty $_.PSPath HWCursor 1 }
 
+# Vulkan и OpenGL на видеокарте Mac. Файлы лежат на диске, только когда их умеет сам Mac и они включены в настройках машины.
+# Windows узнаёт о них из настроек видеокарты. Загрузчик vulkan-1.dll в Windows 11 уже есть.
+$graphics = Join-Path $target 'graphics'
+$files = Join-Path $PSScriptRoot 'graphics'
+$card = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+    Where-Object { "$($_.GetValue('UserModeDriverName'))" -match 'neptune' } | Select-Object -First 1
+$driver = if ($card) { Split-Path (@($card.GetValue('UserModeDriverName')) -match 'neptune')[0] }
+if ($driver) {
+    if (Test-Path $files) {
+        New-Item -ItemType Directory -Force $graphics | Out-Null
+        Get-ChildItem $graphics -Filter '*.old' | Remove-Item -Force -ErrorAction SilentlyContinue
+        foreach ($file in Get-ChildItem $files -Filter '*.dll') {
+            $to = Join-Path $graphics $file.Name
+            if ((Test-Path $to) -and (Get-FileHash $file.FullName).Hash -eq (Get-FileHash $to).Hash) { continue }
+            # Работающий файл нельзя перезаписать, но можно переименовать.
+            if (Test-Path $to) { Move-Item $to "$to.$([Guid]::NewGuid()).old" -Force }
+            Copy-Item $file.FullName $to -Force
+        }
+        [IO.File]::WriteAllText((Join-Path $graphics 'vulkan_okno.txt'), (Join-Path $driver 'vulkan_virtio.dll'))
+        $icd = Get-Content (Join-Path $driver 'virtio_icd.json') -Raw | ConvertFrom-Json
+        $icd.ICD.library_path = '.\vulkan_okno.dll'
+        [IO.File]::WriteAllText((Join-Path $graphics 'vulkan_okno.json'), ($icd | ConvertTo-Json))
+        Set-ItemProperty $card.PSPath VulkanDriverName (Join-Path $graphics 'vulkan_okno.json') -Type String
+        Set-ItemProperty $card.PSPath OpenGLDriverName (Join-Path $graphics 'okno_gl.dll') -Type String
+        Set-ItemProperty $card.PSPath OpenGLVersion 1 -Type DWord
+        Set-ItemProperty $card.PSPath OpenGLFlags 3 -Type DWord
+        # То же для 32-битных программ.
+        [IO.File]::WriteAllText((Join-Path $graphics 'vulkan_okno_x86.txt'), (Join-Path $graphics 'vulkan_virtio_x86.dll'))
+        $icd.ICD.library_path = '.\vulkan_okno_x86.dll'
+        $icd.ICD | Add-Member -Force library_arch '32'
+        [IO.File]::WriteAllText((Join-Path $graphics 'vulkan_okno_x86.json'), ($icd | ConvertTo-Json))
+        Set-ItemProperty $card.PSPath VulkanDriverNameWow (Join-Path $graphics 'vulkan_okno_x86.json') -Type String
+        Set-ItemProperty $card.PSPath OpenGLDriverNameWow (Join-Path $graphics 'okno_gl_x86.dll') -Type String
+        Set-ItemProperty $card.PSPath OpenGLVersionWow 1 -Type DWord
+        Set-ItemProperty $card.PSPath OpenGLFlagsWow 3 -Type DWord
+    } elseif ("$($card.GetValue('OpenGLDriverName'))".StartsWith($graphics)) {
+        # Выключено: OpenGL снова рисует сама Windows.
+        'OpenGLDriverName', 'OpenGLVersion', 'OpenGLFlags', 'OpenGLDriverNameWow', 'OpenGLVersionWow', 'OpenGLFlagsWow', 'VulkanDriverNameWow' | ForEach-Object { Remove-ItemProperty $card.PSPath $_ -ErrorAction SilentlyContinue }
+        Set-ItemProperty $card.PSPath VulkanDriverName (Join-Path $driver 'virtio_icd.json') -Type String
+    }
+}
+
 # Документы Office открываются на Mac, без вопроса «Выберите приложение» при каждом обновлении агента.
 $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
 if (-not (Test-Path $policy)) { New-Item -Force $policy | Out-Null }
@@ -99,6 +141,9 @@ if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'printer.ps1
 & (Join-Path $target 'printer.ps1')
 
 if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'config.json') $target -Force }
+# Запасная копия настроек на случай, если файл испортит внезапное выключение.
+New-Item 'HKLM:\SOFTWARE\Okno' -Force | Out-Null
+Set-ItemProperty 'HKLM:\SOFTWARE\Okno' config ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config.json'))) -Type String
 $csc = Get-ChildItem "$env:WINDIR\Microsoft.NET\Framework*\v4.0.30319\csc.exe" | Sort-Object { $_.FullName -notmatch 'Arm64' } | Select-Object -First 1
 $exe = Join-Path $target 'OknoAgent.exe'
 $new = Join-Path $target 'OknoAgent.new.exe'
@@ -136,6 +181,8 @@ if (Test-Path $new) {
     if ($PSScriptRoot -ne $target) { Copy-Item (Join-Path $PSScriptRoot 'version.txt') $target -Force }
     if (-not $AgentOnly) { Start-Process explorer.exe "`"$exe`"" }   # через explorer: без прав администратора
 }
+# Установленное сразу дописываем на диск: внезапное выключение не должно оставить пустые файлы.
+Write-VolumeCache $env:SystemDrive.Substring(0, 1) -ErrorAction SilentlyContinue
 # Драйвер, сменённый на ходу, работает не полностью. Это начало загрузки: терять ещё нечего.
 if ($AgentOnly -and $gpuChanged) { shutdown /r /t 3 /c (T 'Okno: сменился драйвер видеокарты' 'Okno: the graphics driver has changed') }
 Stop-Transcript | Out-Null

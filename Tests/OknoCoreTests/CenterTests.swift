@@ -72,6 +72,7 @@ final class CenterTests: XCTestCase {
             try FileManager.default.contentsOfDirectory(at: paths.folder, includingPropertiesForKeys: nil).filter { try Data(contentsOf: $0).range(of: secret) != nil }.map(\.lastPathComponent).sorted()
         }
         try AnswerFile.refresh(for: vm, paths: paths)
+        XCTAssertEqual(AnswerFile.version(on: paths), try AnswerFile.version(), "по ней Okno узнаёт устаревший агент")
         XCTAssertEqual(try leaked(), ["answer.iso", "setup.secret"])
         XCTAssertNil(String(decoding: try JSONEncoder().encode(vm), as: UTF8.self).range(of: "Tr0ub4dor"))
         vm.installing = false

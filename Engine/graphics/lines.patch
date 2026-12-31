@@ -1,0 +1,290 @@
+diff --git a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -663,6 +663,55 @@ lower_line_stipple_gs(nir_shader *shader, bool line_rectangular)
+                                        nir_metadata_control_flow, &state);
+ }
+ 
++/* Line stipple without a geometry shader.  The provoking vertex gives the start of the segment as a flat
++ * varying, the same value interpolated gives the current point: their distance is the stipple counter.
++ * The pattern starts again on every segment of a strip. */
++static nir_variable *
++stipple_point_var(nir_shader *shader, nir_variable_mode mode, bool start)
++{
++   nir_variable *var = nir_variable_create(shader, mode, glsl_vec2_type(), start ? "__stipple_start" : "__stipple_point");
++   var->data.interpolation = start ? INTERP_MODE_FLAT : INTERP_MODE_NOPERSPECTIVE;
++   var->data.driver_location = ZINK_STIPPLE_LOCATION + !start;
++   var->data.location = VARYING_SLOT_VAR0 + ZINK_STIPPLE_LOCATION + !start;
++   return var;
++}
++
++static bool
++lower_line_stipple_vs(nir_shader *shader)
++{
++   nir_variable *pos = nir_find_variable_with_location(shader, nir_var_shader_out, VARYING_SLOT_POS);
++   if (!pos)
++      return false;
++   nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(shader)));
++   nir_def *scale = nir_load_push_constant_zink(&b, 2, 32, nir_imm_int(&b, ZINK_GFX_PUSHCONST_VIEWPORT_SCALE));
++   nir_def *point = viewport_map(&b, nir_load_var(&b, pos), scale);
++   nir_store_var(&b, stipple_point_var(shader, nir_var_shader_out, true), point, 0x3);
++   nir_store_var(&b, stipple_point_var(shader, nir_var_shader_out, false), point, 0x3);
++   return true;
++}
++
++static bool
++lower_line_stipple_point_fs(nir_shader *shader)
++{
++   nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(shader)));
++   nir_def *start = nir_load_var(&b, stipple_point_var(shader, nir_var_shader_in, true));
++   nir_def *point = nir_load_var(&b, stipple_point_var(shader, nir_var_shader_in, false));
++   nir_def *pattern = nir_load_push_constant_zink(&b, 1, 32, nir_imm_int(&b, ZINK_GFX_PUSHCONST_LINE_STIPPLE_PATTERN));
++   nir_def *factor = nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, pattern, 16), 0x3ff));
++   nir_def *diff = nir_fabs(&b, nir_fsub(&b, point, start));
++   nir_def *counter = nir_fmax(&b, nir_channel(&b, diff, 0), nir_channel(&b, diff, 1));
++   nir_def *bit = nir_iand_imm(&b, nir_f2u32(&b, nir_fdiv(&b, counter, factor)), 15);
++   /* A wide line is drawn as shifted copies (see zink_draw.cpp): drop the ones shifted along the line. */
++   nir_def *axis = nir_ushr_imm(&b, pattern, 30);
++   nir_def *x_major = nir_fge(&b, nir_channel(&b, diff, 0), nir_channel(&b, diff, 1));
++   nir_def *wrong_copy = nir_ior(&b, nir_iand(&b, nir_ieq_imm(&b, axis, 1), nir_inot(&b, x_major)),
++                                 nir_iand(&b, nir_ieq_imm(&b, axis, 2), x_major));
++   nir_terminate_if(&b, nir_ior(&b, wrong_copy, nir_ieq_imm(&b, nir_iand_imm(&b, nir_ushr(&b, pattern, bit), 1), 0)));
++   shader->info.fs.uses_discard = true;
++   NIR_PASS(_, shader, nir_lower_discard_if, nir_lower_demote_if_to_cf | nir_lower_terminate_if_to_cf);
++   return true;
++}
++
+ static bool
+ lower_line_stipple_fs(nir_shader *shader)
+ {
+@@ -4211,6 +4260,10 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
+       case MESA_SHADER_VERTEX:
+       case MESA_SHADER_TESS_EVAL:
+       case MESA_SHADER_GEOMETRY:
++         if (zink_vs_key_base(key)->line_stipple) {
++            NIR_PASS(_, nir, lower_line_stipple_vs);
++            need_optimize = true;
++         }
+          if (zink_vs_key_base(key)->last_vertex_stage) {
+             if (!zink_vs_key_base(key)->clip_halfz && !screen->info.have_EXT_depth_clip_control) {
+                NIR_PASS(_, nir, nir_lower_clip_halfz);
+@@ -4229,8 +4282,13 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
+             NIR_PASS(_, nir, lower_line_smooth_fs,
+                        zink_fs_key(key)->lower_line_stipple);
+             need_optimize = true;
+-         } else if (zink_fs_key(key)->lower_line_stipple)
++         } else if (zink_fs_key(key)->lower_line_stipple) {
++            if (screen->info.feats.features.geometryShader)
+                NIR_PASS(_, nir, lower_line_stipple_fs);
++            else
++               NIR_PASS(_, nir, lower_line_stipple_point_fs);
++            need_optimize = true;
++         }
+ 
+          if (zink_fs_key(key)->lower_point_smooth) {
+             NIR_PASS(_, nir, nir_lower_point_smooth, false);
+diff --git a/src/gallium/drivers/zink/zink_draw.cpp b/src/gallium/drivers/zink/zink_draw.cpp
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -318,6 +318,61 @@ zink_rast_prim(const struct zink_context *ctx,
+    return prim_type;
+ }
+ 
++/* Metal, and so KosmicKrisp, only draws lines one pixel wide.  A wide line is a set of thin ones,
++ * shifted by whole pixels across the line: along y for x-major lines, along x for y-major ones.
++ * We do not know the direction here, so both sets are drawn. */
++#define ZINK_MAX_EMULATED_LINE_WIDTH 8
++
++static unsigned
++wide_line_copies(const struct zink_context *ctx, bool have_streamout)
++{
++   const struct zink_screen *screen = zink_screen(ctx->base.screen);
++   if (likely(ctx->gfx_pipeline_state.rast_prim != MESA_PRIM_LINES) ||
++       screen->info.feats.features.wideLines || have_streamout ||
++       ctx->rast_state->base.line_width < 1.5f)
++      return 1;
++   /* e.g. XOR: painting a pixel twice would erase it */
++   const struct zink_blend_state *blend = ctx->gfx_pipeline_state.blend_state;
++   if (blend && blend->logicop_enable)
++      return 1;
++   return MIN2(lroundf(ctx->rast_state->base.line_width), ZINK_MAX_EMULATED_LINE_WIDTH) * 2 - 1;
++}
++
++static void
++shift_viewports(struct zink_context *ctx, unsigned num_viewports, bool with_count, unsigned copy, unsigned copies)
++{
++   const int width = (copies + 1) / 2;
++   /* The first copy stays in place: it is also the pixel that both sets share. */
++   int shift = copy ? (int)((copy - 1) % (width - 1)) - (width - 1) / 2 : 0;
++   if (copy && shift >= 0)
++      shift++;
++   const bool along_y = copy < (unsigned)width;
++   VkViewport viewports[PIPE_MAX_VIEWPORTS];
++   for (unsigned i = 0; i < num_viewports; i++) {
++      const struct pipe_viewport_state *vp = &ctx->vp_state.viewport_states[i];
++      viewports[i].x = vp->translate[0] - vp->scale[0] + (along_y ? 0 : shift);
++      viewports[i].y = vp->translate[1] - vp->scale[1] + (along_y ? shift : 0);
++      viewports[i].width = MAX2(vp->scale[0] * 2, 1);
++      viewports[i].height = vp->scale[1] * 2;
++      viewports[i].minDepth = CLAMP(ctx->rast_state->base.clip_halfz ? vp->translate[2] : vp->translate[2] - vp->scale[2], 0, 1);
++      viewports[i].maxDepth = CLAMP(vp->translate[2] + vp->scale[2], 0, 1);
++   }
++   if (with_count)
++      VKCTX(CmdSetViewportWithCount)(ctx->bs->cmdbuf, num_viewports, viewports);
++   else
++      VKCTX(CmdSetViewport)(ctx->bs->cmdbuf, 0, num_viewports, viewports);
++   /* the next draw puts them back */
++   ctx->vp_state_changed = true;
++}
++
++static void
++push_stipple_axis(struct zink_context *ctx, uint32_t axis)
++{
++   const uint32_t stipple = ctx->rast_state->base.line_stipple_pattern | ctx->rast_state->base.line_stipple_factor << 16 | axis << 30;
++   VKCTX(CmdPushConstants)(ctx->bs->cmdbuf, ctx->curr_program->base.layout, VK_SHADER_STAGE_ALL_GRAPHICS,
++                           offsetof(struct zink_gfx_push_constant, line_stipple_pattern), sizeof(uint32_t), &stipple);
++}
++
+ template <zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED>
+ ALWAYS_INLINE static void
+ emit_dynamic_state(struct zink_context *ctx, bool pipeline_changed, unsigned num_viewports, bool uses_shobj)
+@@ -472,7 +527,7 @@ emit_dynamic_state(struct zink_context *ctx, bool pipeline_changed, unsigned num
+             VKCTX(CmdSetDepthClipNegativeOneToOneEXT)(bs->cmdbuf, !rast_state->hw_state.clip_halfz);
+          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_PV))
+             VKCTX(CmdSetProvokingVertexModeEXT)(bs->cmdbuf,
+-                                                rast_state->hw_state.pv_last ?
++                                                ctx->gfx_pipeline_state.dyn_state3.pv_last ?
+                                                 VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT :
+                                                 VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_LINE))
+@@ -834,7 +889,8 @@ zink_draw(struct pipe_context *pctx,
+           zink_get_gs_key(ctx)->lower_gl_point ||
+           zink_get_fs_key(ctx)->lower_line_smooth) {
+ 
+-         assert(zink_get_gs_key(ctx)->lower_line_stipple ==
++         assert(!screen->info.feats.features.geometryShader ||
++                zink_get_gs_key(ctx)->lower_line_stipple ==
+                 zink_get_fs_key(ctx)->lower_line_stipple);
+ 
+          assert(zink_get_gs_key(ctx)->lower_line_smooth ==
+@@ -918,6 +974,12 @@ zink_draw(struct pipe_context *pctx,
+ 
+    bool needs_drawid = reads_drawid && zink_get_last_vertex_key(ctx)->push_drawid;
+    work_count += num_draws;
++   const unsigned line_copies = wide_line_copies(ctx, have_streamout);
++   for (unsigned line_copy = 0; line_copy < line_copies; line_copy++) {
++   if (unlikely(line_copy))
++      shift_viewports(ctx, ctx->vp_state.num_viewports, DYNAMIC_STATE != ZINK_NO_DYNAMIC_STATE, line_copy, line_copies);
++   if (unlikely(line_copies > 1) && zink_get_fs_key(ctx)->lower_line_stipple)
++      push_stipple_axis(ctx, !line_copy ? 0 : line_copy < (line_copies + 1) / 2 ? 1 : 2);
+    if (index_size > 0) {
+       if (dindirect && dindirect->buffer) {
+          assert(num_draws == 1);
+@@ -972,6 +1034,7 @@ zink_draw(struct pipe_context *pctx,
+          draw<HAS_MULTIDRAW>(ctx, dinfo, draws, num_draws, drawid_offset, needs_drawid);
+       }
+    }
++   }
+ 
+    if (unlikely(zink_tracing))
+       zink_cmd_debug_marker_end(ctx, bs->cmdbuf, marker);
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -2836,12 +2836,42 @@ encode_lower_pv_mode(enum mesa_prim prim_type)
+    }
+ }
+ 
++static bool
++zink_stipple_varyings_fit(const struct zink_shader *last, const struct zink_shader *fs)
++{
++   /* both stages must leave the two locations free, see zink_compiler.c */
++   return last && fs && util_bitcount64(last->info.outputs_written) < ZINK_STIPPLE_LOCATION - 1 &&
++          util_bitcount64(fs->info.inputs_read) < ZINK_STIPPLE_LOCATION - 1;
++}
++
+ void
+ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+ {
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+-   if (!screen->info.feats.features.geometryShader)
++   if (!screen->info.feats.features.geometryShader) {
++      const enum mesa_prim mode = ctx->gfx_pipeline_state.gfx_prim_mode;
++      const bool stipple = !screen->optimal_keys && ctx->rast_state->base.line_stipple_enable && !ctx->num_so_targets &&
++                           (mode == MESA_PRIM_LINES || mode == MESA_PRIM_LINE_STRIP || mode == MESA_PRIM_LINE_LOOP) &&
++                           zink_stipple_varyings_fit(ctx->last_vertex_stage, ctx->gfx_stages[MESA_SHADER_FRAGMENT]);
++      if (screen->optimal_keys)
++         return;
++      if (zink_get_last_vertex_key(ctx)->line_stipple != stipple)
++         zink_set_last_vertex_key(ctx)->line_stipple = stipple;
++      if (zink_get_fs_key(ctx)->lower_line_stipple != stipple)
++         zink_set_fs_key(ctx)->lower_line_stipple = stipple;
++      /* The pattern starts at the first vertex, so that one has to be the provoking one.  Flat shaded lines keep
++       * the vertex that gives them their color. */
++      const bool pv_last = ctx->rast_state->hw_state.pv_last && (!stipple || ctx->rast_state->base.flatshade);
++      if (ctx->gfx_pipeline_state.dyn_state3.pv_last != pv_last) {
++         ctx->gfx_pipeline_state.dyn_state3.pv_last = pv_last;
++         ctx->gfx_pipeline_state.dirty = true;
++      }
++      if (ctx->emitted_pv_last != pv_last) {
++         ctx->emitted_pv_last = pv_last;
++         ctx->ds3_states |= BITFIELD_BIT(ZINK_DS3_RAST_PV);
++      }
+       return;
++   }
+ 
+    bool lower_line_stipple = false, lower_line_smooth = false;
+    unsigned lower_pv_mode = 0;
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1233,7 +1233,7 @@ zink_init_screen_caps(struct zink_screen *screen)
+ 
+    caps->line_width_granularity =
+       screen->info.feats.features.wideLines ?
+-      screen->info.props.limits.lineWidthGranularity : 0.1f;
++      screen->info.props.limits.lineWidthGranularity : 1.0f;
+ 
+    caps->point_size_granularity =
+       screen->info.feats.features.largePoints ?
+@@ -1242,7 +1242,7 @@ zink_init_screen_caps(struct zink_screen *screen)
+    caps->max_line_width =
+    caps->max_line_width_aa =
+       screen->info.feats.features.wideLines ?
+-      screen->info.props.limits.lineWidthRange[1] : 1.0f;
++      screen->info.props.limits.lineWidthRange[1] : 8.0f; /* ZINK_MAX_EMULATED_LINE_WIDTH */
+ 
+    caps->max_point_size =
+    caps->max_point_size_aa =
+diff --git a/src/gallium/drivers/zink/zink_shader_keys.h b/src/gallium/drivers/zink/zink_shader_keys.h
+--- a/src/gallium/drivers/zink/zink_shader_keys.h
++++ b/src/gallium/drivers/zink/zink_shader_keys.h
+@@ -28,12 +28,16 @@
+ 
+ #include "compiler/shader_info.h"
+ 
++/* Two varyings of the line stipple emulation, at the end of what every driver has to support. */
++#define ZINK_STIPPLE_LOCATION 28
++
+ struct zink_vs_key_base {
+    bool last_vertex_stage : 1;
+    bool clip_halfz : 1;
+    bool push_drawid : 1;
+    bool robust_access : 1;
+-   uint8_t pad : 4;
++   bool line_stipple : 1; //without geometry shaders
++   uint8_t pad : 3;
+ };
+ 
+ struct zink_vs_key {
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1873,6 +1873,7 @@ struct zink_context {
+ 
+    struct zink_shader *gfx_stages[MESA_SHADER_MESH_STAGES];
+    struct zink_shader *last_vertex_stage;
++   bool emitted_pv_last; //provoking vertex mode last set by the line stipple emulation
+    bool shader_reads_drawid;
+    bool shader_reads_basevertex;
+    struct zink_gfx_pipeline_state gfx_pipeline_state;

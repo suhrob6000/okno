@@ -16,7 +16,6 @@ public class A {
  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateI(IntPtr ci,IntPtr al,out IntPtr inst);
  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumP(IntPtr i,ref uint n,IntPtr[] p);
  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void Props(IntPtr p,IntPtr o);
- [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Neg(ref uint v);
  static T F<T>(IntPtr o,int n){ return P<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(o),n*IntPtr.Size)); }
  static T P<T>(IntPtr p){ return (T)(object)Marshal.GetDelegateForFunctionPointer(p,typeof(T)); }
  public static string D11(){ IntPtr d,c; int fl; int r=D3D11CreateDevice(IntPtr.Zero,1,IntPtr.Zero,0,IntPtr.Zero,0,7,out d,out fl,out c); return "d3d11 hr "+r.ToString("x")+" level "+fl.ToString("x"); }
@@ -25,14 +24,12 @@ public class A {
    foreach(int fl in new int[]{0xc100,0xc000,0xb100,0xb000}){ IntPtr d; int r=D3D12CreateDevice(a,fl,ref g,out d); if(r>=0){ var q=new Guid("0ec870a6-5d7e-4c22-8cfc-5baae07616ed"); IntPtr qq; int r2=F<Queue>(d,8)(d,new int[]{0,0,0,0},ref q,out qq); o+=" level "+fl.ToString("x")+" queue "+r2.ToString("x"); break; } o+=" "+fl.ToString("x")+"="+r.ToString("x"); } }
   return "d3d12"+o; }
  public static string Gl(){ LoadLibraryEx("opengl32.dll",IntPtr.Zero,0); using(var f=new Form()){ IntPtr d=GetDC(f.Handle); var p=new PFD{size=40,ver=1,flags=0x25,color=32,depth=24}; int i=ChoosePixelFormat(d,ref p); SetPixelFormat(d,i,ref p); IntPtr c=wglCreateContext(d); wglMakeCurrent(d,c); return "opengl "+Marshal.PtrToStringAnsi(glGetString(0x1F01))+" "+Marshal.PtrToStringAnsi(glGetString(0x1F02)); } }
- public static string Vk(string dll){ IntPtr m=LoadLibraryEx(dll,IntPtr.Zero,8); if(m==IntPtr.Zero) return "vulkan load error "+Marshal.GetLastWin32Error()+" "+dll; IntPtr ng=GetProcAddress(m,"vk_icdNegotiateLoaderICDInterfaceVersion"); uint v=5; if(ng!=IntPtr.Zero) P<Neg>(ng)(ref v);
-  var g=P<Gipa>(GetProcAddress(m,"vk_icdGetInstanceProcAddr")); IntPtr ci=Marshal.AllocHGlobal(64); for(int i=0;i<64;i++) Marshal.WriteByte(ci,i,0); Marshal.WriteInt32(ci,1); IntPtr inst; int r=P<CreateI>(g(IntPtr.Zero,"vkCreateInstance"))(ci,IntPtr.Zero,out inst); if(r!=0) return "vulkan icd v"+v+" vkCreateInstance "+r;
-  uint n=0; var e=P<EnumP>(g(inst,"vkEnumeratePhysicalDevices")); int r2=e(inst,ref n,null); string o="vulkan icd v"+v+" devices "+n+" ("+r2+")"; if(n>0){ var a=new IntPtr[n]; e(inst,ref n,a); IntPtr b=Marshal.AllocHGlobal(4096); P<Props>(g(inst,"vkGetPhysicalDeviceProperties"))(a[0],b); uint av=(uint)Marshal.ReadInt32(b); o+=" "+Marshal.PtrToStringAnsi(IntPtr.Add(b,20))+" api "+(av>>22)+"."+((av>>12)&1023); } return o; }
+ public static string Vk(string dll){ IntPtr m=LoadLibraryEx(dll,IntPtr.Zero,0); if(m==IntPtr.Zero) return "vulkan load error "+Marshal.GetLastWin32Error()+" "+dll; 
+  var g=P<Gipa>(GetProcAddress(m,"vkGetInstanceProcAddr")); IntPtr ci=Marshal.AllocHGlobal(64); for(int i=0;i<64;i++) Marshal.WriteByte(ci,i,0); Marshal.WriteInt32(ci,1); IntPtr inst; int r=P<CreateI>(g(IntPtr.Zero,"vkCreateInstance"))(ci,IntPtr.Zero,out inst); if(r!=0) return "vulkan vkCreateInstance "+r;
+  uint n=0; var e=P<EnumP>(g(inst,"vkEnumeratePhysicalDevices")); int r2=e(inst,ref n,null); string o="vulkan devices "+n+" ("+r2+")"; if(n>0){ var a=new IntPtr[n]; e(inst,ref n,a); IntPtr b=Marshal.AllocHGlobal(4096); P<Props>(g(inst,"vkGetPhysicalDeviceProperties"))(a[0],b); uint av=(uint)Marshal.ReadInt32(b); o+=" "+Marshal.PtrToStringAnsi(IntPtr.Add(b,20))+" api "+(av>>22)+"."+((av>>12)&1023); } return o; }
 }
 '@
 $o=@("$name")
 foreach($t in 'D11','Gl','D12'){ try{ $o+=[A]::$t() }catch{ $o+="$t error $($_.Exception.InnerException.Message)" }; Invoke-RestMethod "http://10.0.2.2:47990/$name" -Method Post -Body ($o -join "`n") | Out-Null }
-$dll=Get-ChildItem C:\Windows\System32\DriverStore\FileRepository -Recurse -Filter vulkan_virtio_arm64.dll -ErrorAction SilentlyContinue | select -First 1
-try{ $o+=[A]::Vk($dll.FullName) }catch{ $o+="vk error $($_.Exception.Message)" }
-$o+="loader vulkan-1.dll: $(Test-Path C:\Windows\System32\vulkan-1.dll)"
+try{ $o+=[A]::Vk('vulkan-1.dll') }catch{ $o+="vk error $($_.Exception.Message)" }
 $o+='end'; Invoke-RestMethod "http://10.0.2.2:47990/$name" -Method Post -Body ($o -join "`n") | Out-Null

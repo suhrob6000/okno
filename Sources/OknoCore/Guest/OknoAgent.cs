@@ -120,7 +120,6 @@ static class Native
     [DllImport("user32.dll")] public static extern bool SetSystemCursor(IntPtr cursor, int id);
     [DllImport("user32.dll")] public static extern IntPtr CreateCursor(IntPtr instance, int hotX, int hotY, int width, int height, byte[] and, byte[] xor);
     [DllImport("user32.dll")] public static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int width, int height, int step, IntPtr brush, int flags);
-    [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr icon);
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(int action, int param, IntPtr data, int flags);
     // Масштаб экрана: тем же способом его меняет окно «Параметры» Windows.
     [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(int flags, out int paths, out int modes);
@@ -131,8 +130,6 @@ static class Native
     [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
     [StructLayout(LayoutKind.Sequential)] public struct Memory { public int Size, Load; public ulong Total, Free, A, B, C, D, E; }
     [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref Memory data);
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct FileInfo2 { public IntPtr Icon; public int Index; public uint Attributes; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string Type; }
     [StructLayout(LayoutKind.Sequential)] public struct Size { public int W, H; }
     [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IImageFactory { [PreserveSig] int GetImage(Size size, int flags, out IntPtr bitmap); }
@@ -140,29 +137,81 @@ static class Native
     public static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid id, [MarshalAs(UnmanagedType.Interface)] out IImageFactory item);
     [DllImport("gdi32.dll")] public static extern int GetDIBits(IntPtr dc, IntPtr bitmap, int start, int lines, byte[] bits, byte[] info, int usage);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr window);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string path, uint access, int share, IntPtr security, int mode, int flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool FlushFileBuffers(Microsoft.Win32.SafeHandles.SafeFileHandle file);
+    [DllImport("advapi32.dll")] public static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("user32.dll")] public static extern void mouse_event(int flags, int x, int y, int data, IntPtr extra);
     [DllImport("kernel32.dll")] public static extern int WTSGetActiveConsoleSessionId();
     [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int AssocQueryString(int flags, int kind, string name, string verb, StringBuilder result, ref int length);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SHGetFileInfo(string path, uint attributes, ref FileInfo2 info, int size, uint flags);
 }
 
 // Пока Windows стоит на паузе или Mac спит, её часы стоят. Менять время может только служба:
 // агент просит её сверить часы, а само время она берёт у Okno, поэтому подсунуть другое нельзя.
+// Настройки связи с Okno. После внезапного выключения файл может оказаться пустым, поэтому те же настройки лежат и в реестре: он ведёт журнал.
+static class Settings
+{
+    const string Key = @"SOFTWARE\Okno";
+    public static readonly string File = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json");
+    static RegistryKey Machine() { return RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64); }
+
+    public static Dictionary<string, object> Read()
+    {
+        try { return Json.Read(System.IO.File.ReadAllText(File)); }
+        catch (Exception)
+        {
+            using (var machine = Machine())
+            using (var key = machine.OpenSubKey(Key))
+            {
+                var text = key == null ? null : key.GetValue("config") as string;
+                if (text == null) throw;
+                return Json.Read(text);
+            }
+        }
+    }
+    public static void Write(string text)
+    {
+        if (System.IO.File.Exists(File)) System.IO.File.SetAttributes(File, FileAttributes.Normal);   // копия с компакт-диска остаётся «только для чтения»
+        System.IO.File.WriteAllText(File, text);
+        using (var machine = Machine())
+        using (var key = machine.CreateSubKey(Key)) key.SetValue("config", text);
+    }
+}
+
 class Clock : ServiceBase
 {
     public const string Service = "OknoTime";
-    public const int Sync = 200, Desktop = 201;
+    public const int Sync = 200, Desktop = 201, Flush = 202;
+    public static readonly string Flushed = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "flushed");
     static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     public static double Drift(object milliseconds) { return (Epoch.AddMilliseconds(Convert.ToDouble(milliseconds)) - DateTime.UtcNow).TotalSeconds; }
+
+    /// Перед копией и снимком диска: всё, что Windows держит в памяти, должно оказаться на диске.
+    static void FlushDisks()
+    {
+        try
+        {
+            foreach (string hive in new[] { "SYSTEM", "SOFTWARE" })
+                using (var key = Registry.LocalMachine.OpenSubKey(hive)) Native.RegFlushKey(key.Handle);
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                if (drive.DriveType != DriveType.Fixed) continue;
+                using (var volume = Native.CreateFile(@"\\.\" + drive.Name.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+                    if (!volume.IsInvalid) Native.FlushFileBuffers(volume);
+            }
+            File.WriteAllText(Flushed, DateTime.UtcNow.Ticks.ToString());
+        }
+        catch (Exception e) { EventLog.WriteEntry(Service, e.ToString(), EventLogEntryType.Error); }
+    }
 
     protected override void OnCustomCommand(int command)
     {
         if (command == Desktop) { RestartDesktop(); return; }
+        if (command == Flush) { FlushDisks(); return; }
         if (command != Sync) return;
         try
         {
-            var config = Json.Read(File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json")));
+            var config = Settings.Read();
             using (var client = new TcpClient { ReceiveTimeout = 3000, SendTimeout = 3000 })
             {
                 client.Connect("10.0.2.2", Convert.ToInt32(config["port"]));
@@ -237,14 +286,10 @@ class Updater : ServiceBase
                     string source = Path.Combine(drive.RootDirectory.FullName, "okno");
                     if (!File.Exists(Path.Combine(source, "version.txt"))) continue;
                     // Чужому диску не доверяем: ключ должен совпасть с ключом этой машины.
-                    if (Token(source) != Token(home)) continue;
+                    if ((string)Json.Read(File.ReadAllText(Path.Combine(source, "config.json")))["token"] != (string)Settings.Read()["token"]) continue;
                     // Порт Okno мог смениться и без новой версии агента.
-                    string settings = File.ReadAllText(Path.Combine(source, "config.json")), mine = Path.Combine(home, "config.json");
-                    if (File.ReadAllText(mine) != settings)
-                    {
-                        File.SetAttributes(mine, FileAttributes.Normal);   // копия с компакт-диска остаётся «только для чтения»
-                        File.WriteAllText(mine, settings);
-                    }
+                    string settings = File.ReadAllText(Path.Combine(source, "config.json"));
+                    if (!File.Exists(Settings.File) || File.ReadAllText(Settings.File) != settings) Settings.Write(settings);
                     string installed = Path.Combine(home, "version.txt");
                     if (File.Exists(installed) && File.ReadAllText(installed) == File.ReadAllText(Path.Combine(source, "version.txt"))) return;
                     var info = new ProcessStartInfo("powershell.exe",
@@ -257,12 +302,6 @@ class Updater : ServiceBase
         }
         catch (Exception e) { EventLog.WriteEntry(e.ToString(), EventLogEntryType.Error); }
         finally { Stop(); }
-    }
-
-    static string Token(string folder)
-    {
-        var data = Json.Read(File.ReadAllText(Path.Combine(folder, "config.json")));
-        return (string)data["token"];
     }
 }
 
@@ -399,7 +438,7 @@ partial class Agent : ApplicationContext
     Agent()
     {
         string folder = AppDomain.CurrentDomain.BaseDirectory;
-        config = Json.Read(File.ReadAllText(Path.Combine(folder, "config.json")));
+        config = Settings.Read();
         ui.CreateControl();
         IntPtr force = ui.Handle;
         clipboardSequence = Native.GetClipboardSequenceNumber();
@@ -439,7 +478,7 @@ partial class Agent : ApplicationContext
                 {
                     client.NoDelay = true;
                     // Порт Okno служба могла сменить уже после запуска агента.
-                    var fresh = Json.Read(File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.json")));
+                    var fresh = Settings.Read();
                     client.Connect("10.0.2.2", Convert.ToInt32(fresh["port"]));
                     var reader = new StreamReader(client.GetStream(), new UTF8Encoding(false));
                     stream = client.GetStream();
@@ -530,6 +569,19 @@ partial class Agent : ApplicationContext
             case "time":
                 if (Math.Abs(Clock.Drift(m["ms"])) < 2) break;
                 using (var service = new ServiceController(Clock.Service)) service.ExecuteCommand(Clock.Sync);
+                break;
+            case "flush":
+                new Thread(delegate()
+                {
+                    try
+                    {
+                        var before = File.GetLastWriteTimeUtc(Clock.Flushed);
+                        using (var service = new ServiceController(Clock.Service)) service.ExecuteCommand(Clock.Flush);
+                        for (int i = 0; i < 200 && File.GetLastWriteTimeUtc(Clock.Flushed) == before; i++) Thread.Sleep(50);
+                    }
+                    catch (Exception e) { Debug.WriteLine(e); }
+                    Send(new Dictionary<string, object> { { "t", "flushed" } });
+                }) { IsBackground = true }.Start();
                 break;
             case "desktop":
                 using (var service = new ServiceController(Clock.Service)) service.ExecuteCommand(Clock.Desktop);
@@ -1025,8 +1077,9 @@ partial class Agent : ApplicationContext
         try
         {
             Marshal.Copy(blob, 0, memory, blob.Length);
-            // Пароль живёт до выхода из Windows и нигде не сохраняется.
-            var credential = new Native.Credential { Type = 2, TargetName = host, UserName = user, Blob = memory, BlobSize = blob.Length, Persist = 1 };
+            // Persist = 2: иначе установщик, запущенный из папки Mac с правами администратора, просит сетевой пароль —
+            // у него отдельный сеанс. Windows хранит запись зашифрованной, а сам пароль меняется при каждом включении машины.
+            var credential = new Native.Credential { Type = 2, TargetName = host, UserName = user, Blob = memory, BlobSize = blob.Length, Persist = 2 };
             Native.CredWrite(ref credential, 0);
         }
         finally { Marshal.FreeHGlobal(memory); }
@@ -1462,22 +1515,25 @@ partial class Agent : ApplicationContext
         icons.SetApartmentState(ApartmentState.STA);
         icons.Start();
     }
+    /// Значок без стрелки ярлыка. 96 точек хватает и экрану Retina.
     void SendIcon(string path)
     {
-        var info = new Native.FileInfo2();
-        if (Native.SHGetFileInfo(path, 0, ref info, Marshal.SizeOf(typeof(Native.FileInfo2)), 0x100) == IntPtr.Zero || info.Icon == IntPtr.Zero) return;
+        const int side = 96;
         try
         {
-            using (var icon = System.Drawing.Icon.FromHandle(info.Icon))
-            using (var bitmap = icon.ToBitmap())
+            var bits = IconBits(path, side);
+            if (bits == null) return;
+            using (var bitmap = new System.Drawing.Bitmap(side, side, PixelFormat.Format32bppPArgb))
             using (var memory = new MemoryStream())
             {
+                var data = bitmap.LockBits(new System.Drawing.Rectangle(0, 0, side, side), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                Marshal.Copy(bits, 0, data.Scan0, bits.Length);
+                bitmap.UnlockBits(data);
                 bitmap.Save(memory, ImageFormat.Png);
                 Send(new Dictionary<string, object> { { "t", "icon" }, { "path", path }, { "png", Convert.ToBase64String(memory.ToArray()) } });
             }
         }
         catch (Exception e) { Debug.WriteLine(e); }
-        finally { Native.DestroyIcon(info.Icon); }
     }
 }
 

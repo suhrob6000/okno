@@ -1,0 +1,107 @@
+diff --git a/src/compiler/spirv/vtn_debug.c b/src/compiler/spirv/vtn_debug.c
+index f077d94..08cda71 100644
+--- a/src/compiler/spirv/vtn_debug.c
++++ b/src/compiler/spirv/vtn_debug.c
+@@ -7,14 +7,14 @@
+ 
+ #include "vtn_private.h"
+ 
+-#ifdef HAVE_SPIRV_TOOLS
++#if 0 /* Okno: the driver must not depend on SPIRV-Tools at run time */
+ #include <spirv-tools/libspirv.h>
+ #endif /* HAVE_SPIRV_TOOLS */
+ 
+ void
+ spirv_print_asm(FILE *fp, const uint32_t *words, size_t word_count)
+ {
+-#ifdef HAVE_SPIRV_TOOLS
++#if 0 /* Okno: the driver must not depend on SPIRV-Tools at run time */
+    spv_context ctx = spvContextCreate(SPV_ENV_UNIVERSAL_1_6);
+ 
+    spv_binary_to_text_options_t options =
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+index 02fe86f..b6a6e28 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -9,6 +9,8 @@
+ 
+ #include "mtl_types.h"
+ 
++#include <stdbool.h>
++
+ #include <stdint.h>
+ 
+ /* Common encoder utils */
+@@ -96,6 +98,8 @@ void mtl_set_front_face_winding(mtl_render_encoder *encoder,
+ 
+ void mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode);
+ 
++void mtl_set_triangle_fill_lines(mtl_render_encoder *encoder, bool lines);
++
+ void mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
+                                     enum mtl_visibility_result_mode mode,
+                                     size_t offset);
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index 2c35562..583d4b8 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -351,6 +351,15 @@
+    }
+ }
+ 
++void
++mtl_set_triangle_fill_lines(mtl_render_encoder *encoder, bool lines)
++{
++   @autoreleasepool {
++      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++      [enc setTriangleFillMode:lines ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
++   }
++}
++
+ void
+ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
+                                enum mtl_visibility_result_mode mode,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_encoder.c b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+index 57810ab..91c8e20 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_encoder.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+@@ -173,6 +173,11 @@ mtl_set_cull_mode(mtl_render_encoder *encoder, enum mtl_cull_mode mode)
+ {
+ }
+ 
++void
++mtl_set_triangle_fill_lines(mtl_render_encoder *encoder, bool lines)
++{
++}
++
+ void
+ mtl_set_visibility_result_mode(mtl_render_encoder *encoder,
+                                enum mtl_visibility_result_mode mode,
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 8f627aa..22cb3ea 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1297,6 +1297,11 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       }
+    }
+ 
++   /* Metal has no point fill mode, lines are the closest it can do. */
++   if (IS_DIRTY(RS_POLYGON_MODE))
++      mtl_set_triangle_fill_lines(enc, dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE ||
++                                       dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT);
++
+    /* We enable raster discard by setting scissor to size (0, 0) */
+    if (!(dyn->rs.rasterizer_discard_enable || gfx->is_cull_front_and_back) &&
+        (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index bc72779..04ab878 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -231,6 +231,7 @@ kk_get_device_features(
+       .depthClamp = true,
+       .drawIndirectFirstInstance = true,
+       .dualSrcBlend = true,
++      .fillModeNonSolid = true,
+       .fragmentStoresAndAtomics = true,
+       .fullDrawIndexUint32 = true,
+       .imageCubeArray = true,

@@ -23,6 +23,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let backups = Self.store?.backups, backups.job != nil {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "Идёт резервная копия")
+            alert.informativeText = String(localized: "Если выйти сейчас, эту копию придётся сделать заново. Прежние копии останутся.")
+            alert.addButton(withTitle: String(localized: "Продолжить копию"))
+            alert.addButton(withTitle: String(localized: "Остановить и выйти"))
+            if alert.runModal() == .alertSecondButtonReturn { backups.cancel { NSApp.terminate(nil) } }
+            return .terminateCancel
+        }
         guard let store = Self.store, store.hasRunning || store.isBusy else { Self.store?.cancelLoading(); return .terminateNow }
         let alert = NSAlert()
         alert.messageText = store.hasRunning ? String(localized: "Есть работающие машины") : store.busy ?? String(localized: "Машина запускается")

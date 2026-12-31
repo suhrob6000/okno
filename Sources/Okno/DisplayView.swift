@@ -442,6 +442,45 @@ final class DisplayView: NSView {
         if e.phase == .ended || e.phase == .cancelled { scrollRest = .zero }
     }
 
+    /// Щипок: в Windows масштаб меняет Ctrl с колесом.
+    private var pinched: CGFloat = 0
+    var pinchZooms = true
+    override func magnify(with e: NSEvent) {
+        guard pinchZooms else { return }
+        if e.phase == .began { pinched = 0 }
+        pinch(e.magnification, e)
+    }
+    /// Мышь и клавиатура для Windows — разные устройства. Поэтому Ctrl нажимаем чуть раньше колеса, а отпускаем, когда щипок затих.
+    private var zoomReady: Date?, zoomEnd: DispatchWorkItem?
+    func pinch(_ change: CGFloat, _ e: NSEvent) {
+        pinched += change
+        guard abs(pinched) >= Self.pinchStep else { return }
+        if zoomReady == nil, !pressed.values.contains(KeyMap.leftControl) {
+            press(KeyMap.leftControl, down: true)
+            zoomReady = Date(timeIntervalSinceNow: 0.05)
+        }
+        zoomEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in self?.endZoom() }
+        zoomEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: end)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, zoomReady?.timeIntervalSinceNow ?? 0)) { [weak self] in self?.zoom(e) }
+    }
+    private static let pinchStep: CGFloat = 0.08
+    private func zoom(_ e: NSEvent) {
+        var limit = 4
+        while abs(pinched) >= Self.pinchStep, limit > 0 {
+            sendPointer(e, extra: pinched > 0 ? 8 : 16); sendPointer(e)
+            pinched -= pinched > 0 ? Self.pinchStep : -Self.pinchStep
+            limit -= 1
+        }
+    }
+    private func endZoom() {
+        zoomEnd?.cancel()
+        zoomEnd = nil
+        if zoomReady != nil { press(KeyMap.leftControl, down: false) }
+        zoomReady = nil
+    }
+
     func setCursor(_ c: RFBClient.Cursor) {
         let image: NSImage
         if c.width * c.height > 0, let cg = Framebuffer.image(c.bgra, c.width, c.height, alpha: c.premultiplied ? .premultipliedFirst : .first) {
@@ -462,6 +501,7 @@ final class DisplayView: NSView {
     }
     override func keyDown(with e: NSEvent) {
         used()
+        endZoom()
         guard let code = code(e.keyCode) else { return }
         pressed[e.keyCode] = code
         press(code, down: true)
@@ -506,6 +546,7 @@ final class DisplayView: NSView {
         KeyGate.shared.pass { client.key(code, down: down) }
     }
     func releaseKeys() {
+        endZoom()
         pressed.values.forEach { press($0, down: false) }
         pressed.removeAll()
         buttons = 0

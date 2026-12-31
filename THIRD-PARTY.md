@@ -4,12 +4,16 @@
 отдельные программы и библиотеки со своими лицензиями. Samba и wimlib `build-tools.sh` собирает из неизменённых официальных
 исходников. Файлы остальных не изменены: `get-engine.sh` берёт их из официальных
 выпусков, оставляет код для Apple Silicon и подписывает заново. `render-server` собирает `build-render-server.sh` из исходников
-virglrenderer с заплатками из [`Engine/render-server`](Engine/render-server).
+virglrenderer с заплатками из [`Engine/render-server`](Engine/render-server). OpenGL для Windows собирает `build-graphics.sh`
+из исходников Mesa с заплатками из [`Engine/graphics`](Engine/graphics), там же собирается Vulkan для 32-битных программ.
+KosmicKrisp собирает `build-kosmickrisp.sh` с заплаткой из [`Engine/kosmickrisp`](Engine/kosmickrisp).
 
 The Okno source code is MIT licensed. Release builds also contain the components below, taken unmodified by
 `get-engine.sh` from the official releases, thinned to arm64 and re-signed.
 Samba and wimlib are built by `build-tools.sh` from unmodified official sources. `render-server` is built by
-`build-render-server.sh` from virglrenderer with the patches in `Engine/render-server`.
+`build-render-server.sh` from virglrenderer with the patches in `Engine/render-server`, and OpenGL for Windows by
+`build-graphics.sh` from Mesa with the patches in `Engine/graphics`, together with Vulkan for 32-bit apps. KosmicKrisp is built by
+`build-kosmickrisp.sh` with the patch in `Engine/kosmickrisp`.
 
 | Компонент | Лицензия | Исходный код |
 | --- | --- | --- |
@@ -23,6 +27,13 @@ Samba and wimlib are built by `build-tools.sh` from unmodified official sources.
 | directx-native (описания Direct3D, внутри `render-server`) | Apache-2.0 | <https://github.com/osy/directx-native/tree/942bd55dc51c06ec6b905bbf64ebab8e913aed43> |
 | ANGLE (`EGL`, `GLESv2`) | BSD-3-Clause | <https://github.com/utmapp/WebKit> |
 | libepoxy | MIT | <https://github.com/utmapp/libepoxy> |
+| KosmicKrisp (`vulkan_kosmickrisp`), Mesa 26.3.0-devel, с заплаткой | MIT ([текст](licenses/mesa.txt)) | <https://gitlab.freedesktop.org/osy/mesa/-/tree/eed3e1d9bff9eb38890e0f241e87846cdd729fdf> |
+| Mesa Venus (`vulkan_virtio_x86.dll`), без изменений | MIT ([текст](licenses/mesa.txt)) | <https://github.com/utmapp/mesa/tree/3eac9d327e> |
+| libdxg (заголовки WDDM внутри `vulkan_virtio_x86.dll`) | MIT ([текст](licenses/libdxg.txt)) | <https://github.com/microsoft/libdxg/tree/5c28ebb4ead460c23ec5e87decb7d1af7285bb59> |
+| DirectX-Headers 1.618.1 (заголовки внутри `vulkan_virtio_x86.dll`) | MIT ([текст](licenses/directx-headers.txt)) | <https://github.com/microsoft/DirectX-Headers/tree/v1.618.1> |
+| Mesa 26.3.3 (`okno_gl_x64.dll`, `okno_gl_arm64.dll`, `okno_gl_x86.dll`), с заплатками | MIT и другие ([текст](licenses/mesa.txt)) | <https://archive.mesa3d.org/mesa-26.3.3.tar.xz> |
+| zlib 1.3.1 (внутри `okno_gl_*.dll`) | zlib ([текст](licenses/zlib.txt)) | <https://zlib.net/> |
+| llvm-mingw 20261215 (библиотеки C и C++ внутри `okno_gl*.dll`, `vulkan_okno*.dll` и `vulkan_virtio_x86.dll`) | Apache-2.0 с исключением LLVM; mingw-w64 — ZPL-2.1 и другие ([текст](licenses/llvm-mingw.txt)) | <https://github.com/mstorsjo/llvm-mingw> |
 | Vulkan Loader | Apache-2.0 | <https://github.com/KhronosGroup/Vulkan-Loader> |
 | SPICE server | LGPL-2.1-or-later | <https://gitlab.freedesktop.org/spice/spice> |
 | GLib, GStreamer | LGPL-2.1-or-later | <https://gitlab.gnome.org/GNOME/glib>, <https://gitlab.freedesktop.org/gstreamer/gstreamer> |

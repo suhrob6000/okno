@@ -48,11 +48,11 @@ public enum Diagnostics {
         let rows: [(String, Any)] = [
             ("system", vm.system.rawValue), ("state", state), ("installing", vm.installing), ("downloading", vm.download != nil),
             ("profile", vm.profile.rawValue), ("cpus", vm.cpus), ("memoryGB", vm.memoryGB), ("diskGB", vm.diskGB),
-            ("display", vm.display.rawValue), ("3D", vm.accelerated), ("mode", vm.mode.rawValue), ("retina", vm.retina),
+            ("display", vm.display.rawValue), ("3D", vm.accelerated), ("vulkan", vm.vulkan), ("mode", vm.mode.rawValue), ("retina", vm.retina),
             ("screen", vm.screenSize.map { "\($0.width)x\($0.height)" } ?? "auto"), ("scale", vm.screenScale ?? 0), ("coherenceScale", vm.coherenceScale ?? 0),
             ("sound", vm.sound), ("microphone", vm.microphone), ("clipboard", vm.clipboard), ("notifications", vm.notifications),
             ("ownAddress", vm.bridged), ("forwards", vm.forwards.count), ("folders", vm.shares.count), ("readOnlyFolders", vm.shares.filter(\.readOnly).count),
-            ("pauseAfter", vm.pauseAfter), ("dailySnapshots", vm.dailySnapshots), ("onClose", vm.onClose.rawValue), ("macApps", vm.pinned.count),
+            ("pauseAfter", vm.pauseAfter), ("dailySnapshots", vm.dailySnapshots), ("backupDays", vm.backup?.days ?? -1), ("onClose", vm.onClose.rawValue), ("macApps", vm.pinned.count),
             ("ownDrivers", vm.driversISO != nil), ("edition", vm.edition?.rawValue ?? "")]
         return "[machine \(number)]\n" + rows.map { "\($0.0) = \($0.1)" }.joined(separator: "\n") + "\n"
     }
@@ -64,7 +64,8 @@ public enum Diagnostics {
         for vm in vms {
             words += [vm.name, vm.token, vm.account ?? "", vm.id.uuidString, vm.windowsISO ?? "", vm.driversISO ?? ""]
             for folder in vm.shares { words += [folder.name, folder.path] }
-            for app in vm.pinned + vm.recent { words += [app.name, app.path] }
+            if let folder = vm.backup?.folder { words += [folder, (folder as NSString).lastPathComponent] }
+            for app in vm.pinned + vm.recent + (vm.favorites ?? []) + (vm.startApps ?? []) { words += [app.name, app.path] }
         }
         let common = Set(GuestSystem.allCases.map(\.name))
         return words.filter { !common.contains($0) }

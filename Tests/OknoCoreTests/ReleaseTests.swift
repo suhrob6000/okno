@@ -49,8 +49,8 @@ final class ReleaseTests: XCTestCase {
 
     // MARK: Загрузка с сервера, который обрывает связь
 
-    private func download(_ body: Data, sum: String? = nil, cut: Int = .max, ranges: Bool = true) async throws -> (Data, [Int]) {
-        let server = try CuttingServer(body: body, sum: sum ?? SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined(), cut: cut, ranges: ranges)
+    private func download(_ body: Data, sum: String? = nil, cut: Int = .max, ranges: Bool = true, drops: Int = 0) async throws -> (Data, [Int]) {
+        let server = try CuttingServer(body: body, sum: sum ?? SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined(), cut: cut, ranges: ranges, drops: drops)
         defer { server.stop() }
         let base = "http://127.0.0.1:\(server.port)"
         let release = Release(version: Version("9.0")!, notes: "", page: URL(string: base)!, image: URL(string: base + "/Okno-9.0.dmg")!, checksum: URL(string: base + "/Okno-9.0.dmg.sha256")!, size: Int64(body.count))
@@ -76,6 +76,11 @@ final class ReleaseTests: XCTestCase {
         let (data, offsets) = try await download(body, cut: 400_000, ranges: false)
         XCTAssertEqual(data, body)
         XCTAssertEqual(offsets, [0, 0])
+    }
+    /// VPN рвёт соединение ещё до ответа.
+    func testCheckSurvivesDroppedConnections() async throws {
+        let (data, _) = try await download(body, drops: 3)
+        XCTAssertEqual(data, body)
     }
     func testWrongChecksumIsRejected() async {
         do { _ = try await download(body, sum: String(repeating: "0", count: 64)); XCTFail("должна быть ошибка") }
@@ -155,19 +160,21 @@ final class ReleaseTests: XCTestCase {
 /// Без ranges он не умеет продолжать, поэтому обрывает только первое подключение.
 private final class CuttingServer: @unchecked Sendable {
     private let listener: NWListener, queue = DispatchQueue(label: "test.http")
-    private var seen: [Int] = []
+    private var seen: [Int] = [], left = 0
     var offsets: [Int] { queue.sync { seen } }
     var port: UInt16 { listener.port!.rawValue }
 
-    init(body: Data, sum: String, cut: Int, ranges: Bool) throws {
+    init(body: Data, sum: String, cut: Int, ranges: Bool, drops: Int) throws {
+        left = drops
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
-        listener.newConnectionHandler = { [queue] c in
+        listener.newConnectionHandler = { [weak self, queue] c in
             c.start(queue: queue)
-            c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            if let self, self.left > 0 { self.left -= 1; c.forceCancel(); return }
+            c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
                 let text = String(decoding: data ?? Data(), as: UTF8.self)
                 var out: Data
                 if text.contains(".sha256 ") {

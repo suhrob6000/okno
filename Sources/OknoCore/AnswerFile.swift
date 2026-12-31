@@ -74,10 +74,10 @@ public enum AnswerFile {
     }
 
     /// Пересобирает диск с агентом, если он изменился: Windows увидит новую версию и обновит агент.
-    public static func refresh(for vm: VMConfig, paths: VMPaths, gpu: URL? = nil) throws {
+    public static func refresh(for vm: VMConfig, paths: VMPaths, gpu: URL? = nil, graphics: URL? = nil) throws {
         // «+»: драйверы на самом диске OKNO, раньше их брали с отдельного образа.
         let stamp = try !vm.isWindows ? LinuxTools.version() + LinuxTools.list(vm.shares)
-            : version(gpu) + " \(hasDrivers(vm)) \(vm.token) \(AgentServer.defaultPort)" + (vm.account.map { " " + $0 } ?? "") + (vm.installing && drivers != nil ? "+" : "")
+            : version(gpu, graphics) + " \(hasDrivers(vm)) \(vm.token) \(AgentServer.defaultPort)" + (vm.account.map { " " + $0 } ?? "") + (vm.installing && drivers != nil ? "+" : "")
                 + (vm.installing ? (vm.edition.map { " " + $0.rawValue } ?? "") + (SetupPassword.exists(paths) ? " key" : "") : "")
         let fm = FileManager.default
         if fm.fileExists(atPath: paths.answerISO.path),
@@ -87,7 +87,7 @@ public enum AnswerFile {
         if vm.isWindows {
             // Пароль есть только на диске для установки. После неё диск пересобирается без него.
             if !vm.installing { SetupPassword.remove(paths) }
-            try buildISO(at: new, hasDrivers: hasDrivers(vm), token: vm.token, gpu: gpu, account: vm.installing ? vm.account : nil,
+            try buildISO(at: new, hasDrivers: hasDrivers(vm), token: vm.token, gpu: gpu, graphics: graphics, account: vm.installing ? vm.account : nil,
                          password: SetupPassword.read(paths), edition: vm.installing ? vm.edition : nil, drivers: vm.installing ? drivers : nil)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: new.path)
         }
@@ -95,6 +95,11 @@ public enum AnswerFile {
         try? fm.removeItem(at: paths.answerISO)
         try fm.moveItem(at: new, to: paths.answerISO)
         try stamp.write(to: paths.answerVersion, atomically: true, encoding: .utf8)
+    }
+
+    /// Версия агента на диске, который подключён к этой машине: в неё входят и драйверы, а они зависят от настроек машины.
+    public static func version(on paths: VMPaths) -> String {
+        (try? String(contentsOf: paths.answerVersion, encoding: .utf8)).flatMap { $0.split(separator: " ").first.map(String.init) } ?? ""
     }
 
     /// Подписанные драйверы virtio-win, которые нужны Okno.
@@ -105,16 +110,21 @@ public enum AnswerFile {
     }
     static func hasDrivers(_ vm: VMConfig) -> Bool { vm.driversISO != nil || drivers != nil }
 
-    public static func version(_ gpu: URL? = nil) throws -> String {
+    public static func version(_ gpu: URL? = nil, _ graphics: URL? = nil) throws -> String {
         guard let guest = guestFolder else { throw OknoError("В приложении нет файлов агента Windows") }
         var hash = SHA256()
         for name in guestFiles { hash.update(data: try Data(contentsOf: guest.appendingPathComponent(name))) }
         if let gpu { hash.update(data: try Data(contentsOf: gpu.appendingPathComponent("viogpu3d.inf"))) }
+        if let graphics {
+            for name in try FileManager.default.contentsOfDirectory(atPath: graphics.path).sorted() where name.hasSuffix(".dll") {
+                hash.update(data: try Data(contentsOf: graphics.appendingPathComponent(name), options: .mappedIfSafe))
+            }
+        }
         return hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
     }
     private static let guestFiles = ["OknoAgent.cs", "Seamless.cs", "Json.cs", "install.ps1", "printer.ps1"]
 
-    public static func buildISO(at url: URL, hasDrivers: Bool, token: String, gpu: URL? = nil, account: String? = nil, password: String? = nil, edition: WindowsEdition? = nil, drivers: URL? = nil) throws {
+    public static func buildISO(at url: URL, hasDrivers: Bool, token: String, gpu: URL? = nil, graphics: URL? = nil, account: String? = nil, password: String? = nil, edition: WindowsEdition? = nil, drivers: URL? = nil) throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -132,9 +142,10 @@ public enum AnswerFile {
         // Те же папки, что на диске virtio-win: их ищут файл ответов и install.ps1.
         if let drivers { for item in try fm.contentsOfDirectory(at: drivers, includingPropertiesForKeys: nil) where !item.lastPathComponent.hasPrefix(".") { try fm.copyItem(at: item, to: dir.appendingPathComponent(item.lastPathComponent)) } }
         if let gpu { try fm.copyItem(at: gpu, to: tools.appendingPathComponent("gpu3d")) }
+        if let graphics { try fm.copyItem(at: graphics, to: tools.appendingPathComponent("graphics")) }
         try JSONSerialization.data(withJSONObject: ["token": token, "port": Int(AgentServer.defaultPort), "zone": TimeZone.current.identifier], options: .sortedKeys)
             .write(to: tools.appendingPathComponent("config.json"))
-        try version(gpu).write(to: tools.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
+        try version(gpu, graphics).write(to: tools.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
         try Shell.run("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", "OKNO", "-o", url.path, dir.path])
     }
 }

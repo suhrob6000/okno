@@ -17,6 +17,11 @@ struct ControlCenter: View {
             let off = store.vms.filter { store.sessions[$0.id] == nil }
             if !off.isEmpty {
                 VStack(spacing: 2) { ForEach(off) { vm in OffRow(store: store, vm: vm) } }.padding(6).background(Card())
+                if store.sessions.isEmpty, let vm = off.first(where: { $0.isWindows && !$0.installing && !store.isLocked($0) }), !store.home(vm, 4).isEmpty {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
+                        ForEach(store.home(vm, 8)) { app in ProgramTile(name: app.name, icon: store.icon(app, vm).map(Image.init(nsImage:)) ?? Image(systemName: "app.dashed")) { store.launch(app, vm) } }
+                    }.padding(8).background(Card())
+                }
             }
             HStack(spacing: 14) {
                 Button("Открыть Okno") { act { openWindow(id: "main"); NSApp.activate() } }
@@ -47,8 +52,9 @@ struct ControlCenter: View {
 
 extension ControlCenter {
     /// Только для проверок: тот же центр в обычном окне.
-    static func debugWindow(_ store: Store, _ file: String) {
-        let window = NSWindow(contentViewController: NSHostingController(rootView: ControlCenter(store: store, tools: ToolBox()).background(Color(nsColor: .windowBackgroundColor))))
+    static func debugWindow(_ store: Store, _ file: String) { debugWindow(ControlCenter(store: store, tools: ToolBox()), file) }
+    static func debugWindow(_ content: some View, _ file: String) {
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content.background(Color(nsColor: .windowBackgroundColor))))
         window.isReleasedWhenClosed = false
         window.title = "center"
         window.orderFront(nil)
@@ -94,10 +100,7 @@ private struct RunningCard: View {
     @ObservedObject var session: Session
 
     private var state: RunState { store.state(vm) }
-    private var quick: [GuestApp] {
-        var seen = Set<String>()
-        return (vm.recent + vm.pinned).filter { seen.insert($0.path).inserted }.prefix(4).map { GuestApp(name: $0.name, path: $0.path) }
-    }
+    @AppStorage("centerDetails") private var details = false
 
     private var clipboard: String {
         switch session.clipboardState {
@@ -118,55 +121,60 @@ private struct RunningCard: View {
                 }
                 Spacer()
                 round(state == .paused ? "Продолжить" : "Пауза", state == .paused ? "play.fill" : "pause.fill") { state == .paused ? store.resume(vm) : store.pause(vm) }
-                round("Снимок экрана", "camera") { act { store.screenshot(vm) } }.disabled(store.isLocked(vm))
-                round("Завершить работу", "power") { act { store.shutdown(vm) } }
+                round("Выключить", "power") { act { store.shutdown(vm) } }
             }
-            if state == .running, let stats = session.stats {
-                HStack(spacing: 14) {
-                    gauge("Процессор", Double(stats.cpu) / 100, "\(stats.cpu) %")
-                    gauge("Память", stats.memoryUsed / max(1, stats.memoryTotal), "\(gb(stats.memoryUsed)) / \(String(localized: "\(gb(stats.memoryTotal)) ГБ"))")
-                }
-            }
-            VStack(spacing: 5) {
-                row("Видеоускорение", session.accelerated ? "Metal" : String(localized: "Выключено"), session.accelerated)
-                if state == .running { FrameRow(session: session) }
-                if vm.isWindows {
-                    row("Агент Windows", session.agentConnected ? String(localized: "Подключён") : String(localized: "Не подключён"), session.agentConnected)
-                    if session.agentConnected {
-                        row("Буфер обмена", clipboard, session.clipboardState == .ready)
-                        if !vm.shares.isEmpty { row("Общие папки", session.foldersReady ? String(localized: "Подключены") : String(localized: "Не подключены"), session.foldersReady) }
+            if !store.isLocked(vm) {
+                if vm.isWindows { programs }
+                Problems(session: session, vm: vm).font(.callout)
+                HStack {
+                    if vm.isWindows { Menu("Программы") { ForEach(store.apps(vm)) { app in Button(app.name) { act { store.launch(app, vm) } } } }.disabled(store.apps(vm).isEmpty) }
+                    Menu(session.mode.simple) {
+                        ForEach(ViewMode.allCases.filter { vm.isWindows || $0 != .coherence }, id: \.self) { mode in
+                            Toggle(mode.simple, isOn: Binding(get: { session.mode == mode }, set: { _ in act { store.setMode(mode, vm) } }))
+                        }
                     }
-                }
+                    Menu("Ещё") {
+                        Button("Снимок экрана") { act { store.screenshot(vm) } }
+                        Button("Сделать снимок диска") { act { Task { await store.snapshot("-c", Store.stamp(), vm) } } }
+                        if vm.backup != nil { Button("Сделать резервную копию") { act { store.backups.create(vm) } } }
+                        if vm.isWindows { Button("Перезапустить агент") { session.restartAgent() }.disabled(!session.agentConnected) }
+                    }
+                }.controlSize(.small)
             }
-            .font(.callout)
-            if vm.isWindows, !store.isLocked(vm) { actions }
+            Button { details.toggle() } label: {
+                HStack { Text("Подробнее"); Spacer(); Image(systemName: "chevron.right").rotationEffect(.degrees(details ? 90 : 0)) }.foregroundStyle(.secondary).contentShape(Rectangle())
+            }.buttonStyle(.plain).font(.callout).accessibilityValue(details ? "Открыто" : "Закрыто")
+            if details { state(session) }
         }
         .padding(12).background(Card())
     }
 
-    @ViewBuilder private var actions: some View {
-        AgentWarning(session: session, version: store.agentVersion)
-        if session.agentConnected {
-            HStack(alignment: .top, spacing: 2) {
-                tile(String(localized: "Проводник"), Image(systemName: "folder.fill")) { store.launch(GuestApp(name: String(localized: "Проводник"), path: "explorer.exe"), vm, remember: false) }
-                ForEach(quick.prefix(4)) { app in
-                    tile(app.name, session.icons[app.path].map(Image.init(nsImage:)) ?? Image(systemName: "app.dashed")) { store.launch(app, vm) }
-                }
-                Spacer(minLength: 0)
+    private var programs: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
+            ForEach(store.home(vm, 8)) { app in
+                tile(app.name, store.icon(app, vm).map(Image.init(nsImage:)) ?? Image(systemName: "app.dashed")) { store.launch(app, vm) }
             }
-            HStack {
-                Menu("Программы") { ForEach(session.apps) { app in Button(app.name) { act { store.launch(app, vm) } } } }.disabled(session.apps.isEmpty)
-                Menu(session.mode.title) {
-                    ForEach(ViewMode.allCases, id: \.self) { mode in
-                        Toggle(mode.title, isOn: Binding(get: { session.mode == mode }, set: { _ in act { store.setMode(mode, vm) } }))
-                    }
-                }
-                Menu("Ещё") {
-                    Button("Сделать снимок диска") { act { Task { await store.snapshot("-c", Store.stamp(), vm) } } }
-                    Button("Перезапустить агент") { session.restartAgent() }
-                }
-            }.controlSize(.small)
         }
+    }
+
+    @ViewBuilder private func state(_ session: Session) -> some View {
+        if state == .running, let stats = session.stats {
+            HStack(spacing: 14) {
+                gauge("Процессор", Double(stats.cpu) / 100, "\(stats.cpu) %")
+                gauge("Память", stats.memoryUsed / max(1, stats.memoryTotal), "\(gb(stats.memoryUsed)) / \(String(localized: "\(gb(stats.memoryTotal)) ГБ"))")
+            }
+        }
+        VStack(spacing: 5) {
+            row("Видеоускорение", session.accelerated ? "Metal" : String(localized: "Выключено"), session.accelerated)
+            if state == .running { FrameRow(session: session) }
+            if vm.isWindows {
+                row("Связь с Windows", session.agentConnected ? String(localized: "Есть") : String(localized: "Нет"), session.agentConnected)
+                if session.agentConnected {
+                    row("Буфер обмена", clipboard, session.clipboardState == .ready)
+                    if !vm.shares.isEmpty { row("Общие папки", session.foldersReady ? String(localized: "Подключены") : String(localized: "Не подключены"), session.foldersReady) }
+                }
+            }
+        }.font(.callout)
     }
 
     private func gb(_ n: Double) -> String { n.formatted(.number.precision(.fractionLength(1))) }
@@ -182,13 +190,21 @@ private struct RunningCard: View {
     private func row(_ title: LocalizedStringKey, _ value: String, _ good: Bool) -> some View {
         HStack(spacing: 6) { Text(title); Spacer(); Circle().fill(good ? .green : .secondary.opacity(0.5)).frame(width: 7, height: 7); Text(value).foregroundStyle(.secondary) }
     }
-    private func tile(_ name: String, _ icon: Image, _ work: @escaping () -> Void) -> some View {
-        Button { act(work) } label: {
+    private func tile(_ name: String, _ icon: Image, _ work: @escaping () -> Void) -> some View { ProgramTile(name: name, icon: icon, open: work) }
+}
+
+private struct ProgramTile: View {
+    let name: String, icon: Image, open: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button { act(open) } label: {
             VStack(spacing: 4) {
-                icon.resizable().scaledToFit().frame(width: 28, height: 28).foregroundStyle(.tint)
-                Text(name).font(.caption2).lineLimit(1)
-            }.frame(width: 59).padding(.vertical, 4).contentShape(Rectangle())
-        }.buttonStyle(.plain).help(name)
+                icon.resizable().scaledToFit().frame(width: 32, height: 32)
+                Text(name).font(.caption).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 7).padding(.horizontal, 3)
+            .background(.quaternary.opacity(hover ? 0.9 : 0), in: RoundedRectangle(cornerRadius: 9, style: .continuous)).contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover { hover = $0 }.help(name)
     }
 }
 
@@ -217,28 +233,26 @@ private struct FrameRow: View {
 /// Агент обычно обновляется сам за полминуты после запуска Windows. Предупреждаем, только если этого не случилось.
 struct AgentWarning: View {
     @ObservedObject var session: Session
-    let version: String
+    /// Состояние сеанса обновляется раз в пару секунд, поэтому отдельный таймер не нужен.
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { time in
-            if session.agentIsOld(than: version, now: time.date) {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    if session.agentVersion.isEmpty { Text("Агент в Windows от другой версии Okno. Перезапустите Windows, и он обновится.") }
-                    else {
-                        Text("Агент в Windows от другой версии Okno. Часть функций может не работать.")
-                        Spacer()
-                        Button("Обновить агент") { session.updateAgent() }.help("Windows попросит подтверждение.")
-                    }
-                }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
-            }
+        if session.agentIsOld() {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                if session.agentVersion.isEmpty { Text("Агент в Windows от другой версии Okno. Перезапустите Windows, и он обновится.") }
+                else {
+                    Text("Агент в Windows от другой версии Okno. Часть функций может не работать.")
+                    Spacer()
+                    Button("Обновить агент") { session.updateAgent() }.help("Windows попросит подтверждение.")
+                }
+            }.font(.callout).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
 
 extension Session {
     var accelerated: Bool { graphics == "3D" || (!vm.isWindows && uses3D) }
-    func agentIsOld(than version: String, now: Date = .now) -> Bool {
-        guard agentConnected, !version.isEmpty, agentVersion != version, let connectedAt else { return false }
+    func agentIsOld(now: Date = .now) -> Bool {
+        guard agentConnected, !diskVersion.isEmpty, agentVersion != diskVersion, let connectedAt else { return false }
         return now.timeIntervalSince(connectedAt) > 150
     }
     func restartAgent() { ask(["t": "restart"]) }
@@ -248,10 +262,6 @@ extension Session {
 // MARK: Отчёт
 
 extension Store {
-    /// Версия агента, которую ставит это Okno.
-    var agentVersion: String { Self.bundledAgent }
-    private static let bundledAgent = (try? AnswerFile.version(Engine3D.bundled?.driver)) ?? ""
-
     /// Файлы отчёта, уже без личных данных.
     func report() async -> [String: String] {
         for session in sessions.values where session.agentConnected { session.ask(["t": "report"]) }
@@ -259,7 +269,7 @@ extension Store {
         let info = Bundle.main.infoDictionary ?? [:], os = ProcessInfo.processInfo.operatingSystemVersion
         let space = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
         var text = """
-        Okno \(info["CFBundleShortVersionString"] ?? "?"), agent \(agentVersion)
+        Okno \(info["CFBundleShortVersionString"] ?? "?")
         macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion), \(Self.model), \(Host.totalCores) cores (\(Host.performanceCores) P), \(Host.memoryGB) GB, free disk \((space ?? 0) >> 30) GB
         engine 3D: \(Engine3D.bundled != nil), Samba: \(SharedFolderServer.isAvailable), language: \(Bundle.main.preferredLocalizations.first ?? "")
 
@@ -270,7 +280,7 @@ extension Store {
             text += Diagnostics.summary(vm, number: i + 1, state: "\(state(vm))")
             text += "disk used = \(diskUsage(vm) >> 20) MB\n"
             if let s = sessions[vm.id] {
-                text += "agent = \(s.agentConnected ? s.agentVersion.isEmpty ? "old" : s.agentVersion : "-")\nwindows = \(s.guestBuild)\ngraphics = \(s.graphics)\nfolders = \(s.foldersReady)\nframes = \(s.frames)\n"
+                text += "agent = \(s.agentConnected ? s.agentVersion.isEmpty ? "old" : s.agentVersion : "-"), on disk \(s.diskVersion)\nwindows = \(s.guestBuild)\ngraphics = \(s.graphics)\nfolders = \(s.foldersReady)\nframes = \(s.frames)\n"
                 if let n = s.stats { text += "cpu = \(n.cpu) %, memory = \(n.memoryUsed) / \(n.memoryTotal) GB, C: free \(Int(n.diskFree)) / \(Int(n.diskTotal)) GB\n" }
                 text += s.driverReport.joined(separator: "\n") + "\n"
             }

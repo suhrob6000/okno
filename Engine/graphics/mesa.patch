@@ -1,0 +1,132 @@
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -414,6 +414,12 @@
+ {
+    VkResult error = VKSCR(GetPhysicalDeviceSurfaceCapabilitiesKHR)(screen->pdev, cdt->surface, &cdt->caps);
+    zink_screen_handle_vkresult(screen, error);
++   /* A window may have an empty client area while it is being laid out.  GL
++    * allows drawing to it, but Vulkan images cannot be empty. */
++   if (error == VK_SUCCESS && cdt->type == KOPPER_WIN32) {
++      cdt->caps.currentExtent.width = MAX2(cdt->caps.currentExtent.width, 1);
++      cdt->caps.currentExtent.height = MAX2(cdt->caps.currentExtent.height, 1);
++   }
+    return error;
+ }
+ 
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -707,6 +707,22 @@ stw_framebuffer_present_locked(HDC hdc,
+ static void
+ wait_swap_interval(struct stw_framebuffer *fb, int interval)
+ {
++   /* DwmFlush returns when the compositor takes the next frame, so the swaps
++    * keep its pace.  Sleeping for a guessed time makes them uneven. */
++   typedef HRESULT (WINAPI *flush_fn)(void);
++   static flush_fn flush;
++   static bool looked_up;
++   if (!looked_up) {
++      HMODULE dwm = LoadLibraryExA("dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++      flush = dwm ? (flush_fn)(void *)GetProcAddress(dwm, "DwmFlush") : NULL;
++      looked_up = true;
++   }
++   bool waited = flush != NULL;
++   for (int i = 0; waited && i < interval; i++)
++      waited = SUCCEEDED(flush());
++   if (waited)
++      return;
++
+    /* Note: all time variables here are in units of microseconds */
+    int64_t cur_time = os_time_get_nano() / 1000;
+ 
+diff --git a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
+--- a/src/gallium/targets/wgl/wgl.c
++++ b/src/gallium/targets/wgl/wgl.c
+@@ -100,8 +100,14 @@ wgl_screen_create_by_name(HDC hDC, const char* driver, struct sw_winsys *winsys)
+ #ifdef GALLIUM_ZINK
+    if (strcmp(driver, "zink") == 0) {
+       screen = zink_create_screen(winsys, NULL);
+-      if (screen)
++      if (screen) {
+          use_zink = true;
++         /* KosmicKrisp has neither transform feedback nor geometry shaders,
++          * which limits Mesa to OpenGL 2.1 although everything else up to 3.3
++          * is there.  Few programs use the two, many insist on 3.x. */
++         if (!GetEnvironmentVariableA("MESA_GL_VERSION_OVERRIDE", NULL, 0))
++            SetEnvironmentVariableA("MESA_GL_VERSION_OVERRIDE", "3.3COMPAT");
++      }
+    }
+ #endif
+ #ifdef GALLIUM_SOFTPIPE
+diff --git a/src/mesa/main/shaderapi.c b/src/mesa/main/shaderapi.c
+--- a/src/mesa/main/shaderapi.c
++++ b/src/mesa/main/shaderapi.c
+@@ -1251,6 +1251,17 @@ _mesa_compile_shader(struct gl_context *ctx, struct gl_shader *sh)
+       return;
+    }
+ 
++   /* The version may promise geometry shaders (MESA_GL_VERSION_OVERRIDE) that
++    * the driver doesn't have.  Tell the program so instead of losing the
++    * device in the first draw. */
++   if (sh->Stage == MESA_SHADER_GEOMETRY &&
++       !ctx->screen->shader_caps[MESA_SHADER_GEOMETRY].max_instructions) {
++      ralloc_free(sh->InfoLog);
++      sh->InfoLog = ralloc_strdup(sh, "error: geometry shaders are not supported by this GPU\n");
++      sh->CompileStatus = COMPILE_FAILURE;
++      return;
++   }
++
+    if (!sh->Source) {
+       /* If the user called glCompileShader without first calling
+        * glShaderSource, we should fail to compile, but not raise a GL_ERROR.
+diff --git a/src/util/strtod.c b/src/util/strtod.c
+--- a/src/util/strtod.c
++++ b/src/util/strtod.c
+@@ -61,6 +61,28 @@
+    return loc;
+ }
+ 
++#elif defined(_WIN32)
++
++/* The application may call setlocale() in the C runtime we share with it.
++ * With a decimal comma strtod() would read "0.5" in a shader as 0. */
++#include <locale.h>
++
++static _locale_t loc;
++
++static void
++_mesa_locale_init_once(void)
++{
++   loc = _create_locale(LC_ALL, "C");
++}
++
++static ALWAYS_INLINE _locale_t
++_mesa_get_locale(void)
++{
++   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
++   util_call_once(&once, _mesa_locale_init_once);
++   return loc;
++}
++
+ #endif
+ 
+ /**
+@@ -72,6 +94,8 @@
+ {
+ #if defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
+    return strtod_l(s, end, _mesa_get_locale());
++#elif defined(_WIN32)
++   return _strtod_l(s, end, _mesa_get_locale());
+ #else
+    return strtod(s, end);
+ #endif
+@@ -87,6 +111,8 @@
+ {
+ #if defined(_GNU_SOURCE) && defined(HAVE_STRTOD_L)
+    return strtof_l(s, end, _mesa_get_locale());
++#elif defined(_WIN32)
++   return _strtof_l(s, end, _mesa_get_locale());
+ #elif defined(HAVE_STRTOF)
+    return strtof(s, end);
+ #else

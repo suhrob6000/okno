@@ -1,0 +1,223 @@
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -43,7 +43,11 @@
+       return true;
+ 
+ #ifdef __APPLE__
+-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
++   /* The loader ships inside the application, not in a system folder. */
++   const char *path = getenv("VKR_VULKAN_LIBRARY_PATH");
++   lib->handle = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
++   if (lib->handle == NULL)
++      lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+       lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+index c10503d..308526f 100644
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -77,6 +77,8 @@ vkr_dispatch_vkGetBufferMemoryRequirements(
+ 
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits = vkr_physical_device_get_memory_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryTypeBits, true);
+ }
+ 
+ static void
+@@ -89,6 +91,10 @@ vkr_dispatch_vkGetBufferMemoryRequirements2(
+ 
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++
++   VkMemoryRequirements *reqs = &args->pMemoryRequirements->memoryRequirements;
++   reqs->memoryTypeBits = vkr_physical_device_get_memory_type_bits(
++      dev->physical_device, reqs->memoryTypeBits, true);
+ }
+ 
+ static void
+@@ -164,6 +170,10 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
++
++   VkMemoryRequirements *reqs = &args->pMemoryRequirements->memoryRequirements;
++   reqs->memoryTypeBits = vkr_physical_device_get_memory_type_bits(
++      dev->physical_device, reqs->memoryTypeBits, true);
+ }
+ 
+ void
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 1c460fd..63456dd 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -301,6 +301,11 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   /* both guest types are the same one on the host */
++   const uint32_t host_type_index =
++      physical_dev->is_memory_type_split ? 0 : mem_type_index;
++   alloc_info->memoryTypeIndex = host_type_index;
++
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+@@ -380,7 +385,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       args->ret = dev->GetMemoryHostPointerPropertiesEXT(
+          dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+          shm->ptr, &host_props);
+-      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << mem_type_index))) {
++      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << host_type_index))) {
+          vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       }
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index c9d9964..b3669d9 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -93,7 +93,10 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+ 
+-   vkr_image_create_and_add(dispatch->data, args);
++   const bool linear = args->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR;
++   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
++   if (img)
++      img->linear = linear;
+ }
+ 
+ static void
+@@ -111,8 +114,12 @@ vkr_dispatch_vkGetImageMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const bool linear = vkr_image_from_handle(args->image)->linear;
++
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits = vkr_physical_device_get_memory_type_bits(
++      dev->physical_device, args->pMemoryRequirements->memoryTypeBits, linear);
+ }
+ 
+ static void
+@@ -123,8 +130,14 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   const bool linear = vkr_image_from_handle(args->pInfo->image)->linear;
++
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++
++   VkMemoryRequirements *reqs = &args->pMemoryRequirements->memoryRequirements;
++   reqs->memoryTypeBits = vkr_physical_device_get_memory_type_bits(
++      dev->physical_device, reqs->memoryTypeBits, linear);
+ }
+ 
+ static void
+@@ -294,6 +307,10 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
++
++   VkMemoryRequirements *reqs = &args->pMemoryRequirements->memoryRequirements;
++   reqs->memoryTypeBits = vkr_physical_device_get_memory_type_bits(
++      dev->physical_device, reqs->memoryTypeBits, args->pInfo->pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR);
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
+index 70a9800..c2de480 100644
+--- a/src/venus/vkr_image.h
++++ b/src/venus/vkr_image.h
+@@ -10,6 +10,8 @@
+ 
+ struct vkr_image {
+    struct vkr_object base;
++
++   bool linear;
+ };
+ VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+ 
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 774705e..2b15489 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -165,6 +165,27 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
+    vk->GetPhysicalDeviceProperties2(handle, &props2);
+ }
+ 
++/* When dma_buf is emulated, host visible memory is shm imported as host memory,
++ * and Metal cannot place an optimally tiled texture in such memory.  A host
++ * whose only memory type is host visible would leave the guest no memory for
++ * its images at all.  Show the guest that type twice: type 0 is device local
++ * and stays in a Metal heap, type 1 is host visible and becomes shm.
++ */
++static void
++vkr_physical_device_split_memory_type(struct vkr_physical_device *physical_dev)
++{
++   VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++
++   if (!physical_dev->is_dma_buf_emulated || props->memoryTypeCount != 1 ||
++       !(props->memoryTypes[0].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++      return;
++
++   props->memoryTypes[1] = props->memoryTypes[0];
++   props->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++   props->memoryTypeCount = 2;
++   physical_dev->is_memory_type_split = true;
++}
++
+ static void
+ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_dev)
+ {
+@@ -172,6 +193,7 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+ 
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
++   vkr_physical_device_split_memory_type(physical_dev);
+ 
+    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
+     * assume any VkDeviceMemory with the memory type can be made external and
+@@ -753,6 +775,7 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
+       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
+       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                              args->pMemoryProperties);
++      args->pMemoryProperties->memoryProperties = physical_dev->memory_properties;
+    }
+ }
+ 
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index d51c9f4..d1721de 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -32,6 +32,8 @@ struct vkr_physical_device {
+    bool EXT_external_memory_host;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
++   /* see vkr_physical_device_split_memory_type */
++   bool is_memory_type_split;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+@@ -46,6 +48,17 @@ struct vkr_physical_device {
+ };
+ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+ 
++/* Memory types of the guest a resource can live in, given those of the host. */
++static inline uint32_t
++vkr_physical_device_get_memory_type_bits(const struct vkr_physical_device *physical_dev,
++                                         uint32_t host_bits,
++                                         bool host_memory)
++{
++   if (!physical_dev->is_memory_type_split || !host_bits)
++      return host_bits;
++   return host_memory ? 0x3 : 0x1;
++}
++
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ 

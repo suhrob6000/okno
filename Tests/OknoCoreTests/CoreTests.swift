@@ -258,6 +258,28 @@ final class SharedFolderTests: XCTestCase {
         XCTAssertTrue(plain.contains("-vnc"))
         XCTAssertFalse(plain.contains { $0.contains("snapshot=on") || $0.contains("virtio-ramfb-gl") })
         XCTAssertNil(Engine3D(folder: folder.appendingPathComponent("нет")))
+        XCTAssertFalse(fast.contains { $0.contains("venus") }, "без драйвера Vulkan на Mac")
+        XCTAssertNil(engine.environment(cache: folder)["VK_DRIVER_FILES"])
+        for file in ["share/vulkan/kosmickrisp.json", "graphics/vulkan_okno.dll", "driver/viogpu3d.inf"] {
+            let url = folder.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("GRAPHICS \(file)".utf8).write(to: url)
+        }
+        func venus(_ vm: VMConfig) -> Bool { qemu.arguments(for: vm, paths: paths, engine: engine).contains { $0.contains(",venus=true") } }
+        if #available(macOS 26, *) {
+            XCTAssertTrue(venus(vm))
+            XCTAssertNotNil(engine.environment(cache: folder)["VK_DRIVER_FILES"])
+            var off = vm
+            off.vulkan = false
+            XCTAssertFalse(venus(off), "выключено в настройках")
+            let graphics = try XCTUnwrap(engine.graphics), iso = folder.appendingPathComponent("a.iso")
+            XCTAssertNotEqual(try AnswerFile.version(engine.driver, graphics), try AnswerFile.version(engine.driver), "Windows должна заметить переключение")
+            try AnswerFile.buildISO(at: iso, hasDrivers: false, token: "t", gpu: engine.driver, graphics: graphics)
+            XCTAssertNotNil(try Data(contentsOf: iso).range(of: Data("GRAPHICS graphics/vulkan_okno.dll".utf8)))
+        } else {
+            XCTAssertFalse(venus(vm))
+            XCTAssertNil(engine.graphics)
+        }
         XCTAssertNil(engine.qemu, "без прошивок движок неполный")
         for file in ["bin/qemu-img", "share/edk2-aarch64-code.fd", "share/edk2-arm-vars.fd"] {
             let url = folder.appendingPathComponent(file)

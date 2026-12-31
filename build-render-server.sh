@@ -47,7 +47,7 @@ Cflags: -I$work/libepoxy/include -I$work/epoxy/include
 Libs: $work/epoxy/src/libepoxy.dylib
 P
 export PKG_CONFIG_PATH="$work/pc"
-run meson setup "$work/build" "$work/virglrenderer" --wrap-mode=nodownload --buildtype=release -Dtests=false -Dvenus=false -Dneptune=true \
+run meson setup "$work/build" "$work/virglrenderer" --wrap-mode=nodownload --buildtype=release -Dtests=false -Dvenus=true -Dvulkan-dload=true -Dneptune=true \
   -Drender-server-mode=process "-Dc_args=$flags" "-Dc_link_args=-arch arm64 -mmacosx-version-min=14.0 -Wl,-dead_strip_dylibs"
 # pipe2 появилась в macOS 27, а Okno работает с macOS 14.
 sed -i '' '/HAVE_PIPE2/d' "$work/build/config.h"

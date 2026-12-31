@@ -1,7 +1,28 @@
 import AppKit
 import OknoCore
 
-struct GuestApp: Identifiable, Hashable { let name: String, path: String; var id: String { path } }
+struct GuestApp: Identifiable, Hashable {
+    let name: String, path: String
+    var id: String { path }
+    /// Служебные программы самой Windows: в коротком списке им место после обычных.
+    var isSystem: Bool {
+        let path = path.lowercased()
+        return ["administrative tools", "system tools", "accessories", "accessibility", "windows powershell", "maintenance", "startup"].contains { path.contains("\\programs\\\($0)\\") }
+            || ["administrative tools.lnk", "file explorer.lnk", "control panel.lnk", "run.lnk"].contains { path.hasSuffix("\\\($0)") }
+    }
+    /// Удаление программ и описания к ним: на главной они только мешают, в «Все программы» остаются.
+    var isExtra: Bool {
+        let name = name.lowercased()
+        return ["uninstall", "unins000", "удалить ", "удаление ", "деинсталл"].contains { name.hasPrefix($0) }
+            || ["readme", "read me", "user manual", "user guide", "release notes", "руководство пользователя"].contains { name.contains($0) }
+    }
+    /// Закреплённая программа может вести прямо на файл, а Windows присылает её ярлык. Без сверки она стояла бы дважды и без значка.
+    static func known(_ launcher: Launcher, in list: [GuestApp]) -> GuestApp {
+        if let same = list.first(where: { $0.path.lowercased() == launcher.path.lowercased() }) { return same }
+        let named = list.filter { $0.name == launcher.name }
+        return named.count == 1 ? named[0] : GuestApp(name: launcher.name, path: launcher.path)
+    }
+}
 
 /// Что происходит внутри Windows: присылает агент раз в пару секунд.
 struct GuestStats: Equatable { var cpu = 0, memoryUsed = 0.0, memoryTotal = 0.0, diskFree = 0.0, diskTotal = 0.0 }
@@ -10,13 +31,16 @@ struct GuestStats: Equatable { var cpu = 0, memoryUsed = 0.0, memoryTotal = 0.0,
 @MainActor
 final class Session: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var mode: ViewMode = .window
-    @Published private(set) var agentConnected = false
+    @Published private(set) var agentConnected = false { didSet { if agentConnected != oldValue { linked?() } } }
+    var linked: (() -> Void)?
     @Published private(set) var apps: [GuestApp] = []
+    var cache: ProgramCache?
     @Published private(set) var preview: CGImage?
     @Published private(set) var transfer: String?
 
     @Published private(set) var sharesProblem: String?
     @Published private(set) var icons: [String: NSImage] = [:]
+    private var flushed = Date.distantPast
     @Published private(set) var stats: GuestStats?
     @Published private(set) var cpuHistory: [Int] = []
     @Published private(set) var graphics = ""
@@ -25,6 +49,8 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
     /// Сколько кадров Windows показано с начала сеанса.
     private(set) var frames = 0
     @Published private(set) var agentVersion = ""
+    /// Версия на диске, с которого Windows обновляет агент.
+    var diskVersion = ""
     private(set) var guestBuild = ""
     private(set) var connectedAt: Date?
     private(set) var driverReport: [String] = []
@@ -145,6 +171,13 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
             guests?.debugViews(in: URL(fileURLWithPath: path).deletingLastPathComponent())
             return
         }
+        if what.hasPrefix("pinch "), let change = Double(what.dropFirst(6)) {
+            let target = guests?.views.first ?? view
+            let middle = target.convert(NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: nil)
+            if let e = NSEvent.mouseEvent(with: .mouseMoved, location: middle, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: target.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) { target.pinch(change, e) }
+            return
+        }
         if what.hasPrefix("lang ") {
             // Смена языка Mac и сразу за ней набор тех же клавиш.
             KeyGate.shared.close()
@@ -188,9 +221,10 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         self.vm = vm
         updateTitle()
         view.commandIsControl = vm.commandIsControl
+        view.pinchZooms = vm.pinchZooms
         let oldScale = view.scale
         view.scale = vm.retina ? window.backingScaleFactor : 1
-        guests?.views.forEach { $0.commandIsControl = vm.commandIsControl; $0.scale = view.scale }
+        guests?.views.forEach { $0.commandIsControl = vm.commandIsControl; $0.pinchZooms = vm.pinchZooms; $0.scale = view.scale }
         shareClipboard()
         if vm.openers != old.openers { agent?.send(vm.handlers) }
         agent?.send(["t": "notify", "on": vm.notifications])
@@ -442,6 +476,7 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         new.client = client
         new.scale = view.scale
         new.commandIsControl = vm.commandIsControl
+        new.pinchZooms = vm.pinchZooms
         new.used = view.used
         new.dropFiles = view.dropFiles
         new.draggedOut = view.draggedOut
@@ -616,8 +651,9 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
         case "apps":
             apps = (m["list"] as? [[String]] ?? []).filter { $0.count == 2 }.map { GuestApp(name: $0[0], path: $0[1]) }
             startApp?.save(apps)
+            cache?.save(apps)
         case "icon":
-            if let path = m["path"] as? String, let data = (m["png"] as? String).flatMap({ Data(base64Encoded: $0) }) { icons[path] = NSImage(data: data) }
+            if let path = m["path"] as? String, let data = (m["png"] as? String).flatMap({ Data(base64Encoded: $0) }) { icons[path] = NSImage(data: data); cache?.save(icon: data, path) }
         case "stats":
             func n(_ k: String) -> Double { (m[k] as? NSNumber)?.doubleValue ?? 0 }
             stats = GuestStats(cpu: Int(n("cpu")), memoryUsed: n("used"), memoryTotal: n("total"), diskFree: n("free"), diskTotal: n("disk"))
@@ -629,6 +665,7 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
             guard let w = m["w"] as? Int, let h = m["h"] as? Int, let zoom = m["scale"] as? Int, w >= 640, h >= 400 else { return }
             // Вместе с разрешением запоминаем и масштаб, который человек при этом видит.
             screenChosen(m["size"] as? Bool == true ? ScreenSize(width: w, height: h) : nil, zoom, mode == .coherence)
+        case "flushed": flushed = Date()
         case "report": driverReport = m["lines"] as? [String] ?? []
         case "cursor": guestCursor(m)
         case "shares":
@@ -734,6 +771,14 @@ final class Session: NSObject, ObservableObject, NSWindowDelegate {
 
     /// Команда агенту без ответа, например освобождение места на диске.
     func ask(_ message: [String: Any]) { agent?.send(message) }
+    /// Перед копией или снимком работающей Windows: просит её дописать на диск всё, что она держит в памяти. Без ответа ждём недолго.
+    func flush() async {
+        guard agentConnected else { return }
+        let asked = Date()
+        ask(["t": "flush"])
+        while flushed < asked, agentConnected, Date().timeIntervalSince(asked) < 12 { try? await Task.sleep(for: .milliseconds(100)) }
+        debugLog("flush \(Date().timeIntervalSince(asked)) \(flushed >= asked)")
+    }
     /// Сочетание клавиш кодами набора 1.
     func press(_ codes: [UInt32]) {
         codes.forEach { client?.key($0, down: true) }

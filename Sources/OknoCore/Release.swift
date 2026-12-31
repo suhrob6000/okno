@@ -82,7 +82,16 @@ public struct Release: Equatable, Sendable {
     static func fetch(_ url: URL, _ source: ReleaseSource) async throws -> Data {
         let session = URLSession(configuration: .ephemeral, delegate: RedirectGuard(source), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: source.request(url))
+        // VPN и прокси иногда рвут соединение ещё при подключении: одна неудача ничего не значит.
+        var attempt = 1, answer: (Data, URLResponse)?
+        while answer == nil {
+            do { answer = try await session.data(for: source.request(url)) }
+            catch let error as URLError where attempt < 4 && ![.cancelled, .notConnectedToInternet, .timedOut].contains(error.code) {
+                try await Task.sleep(for: .milliseconds(500 * attempt))
+                attempt += 1
+            }
+        }
+        let (data, response) = answer!
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw OknoError(String(localized: "GitHub сейчас не отвечает на запрос. Попробуйте позже.")) }
         return data
     }

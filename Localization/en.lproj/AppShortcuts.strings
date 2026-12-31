@@ -1,0 +1,8 @@
+"Открой ${program} в ${applicationName}" = "Open ${program} in ${applicationName}";
+"Открой программу в ${applicationName}" = "Open a program in ${applicationName}";
+"Включи ${applicationName}" = "Turn on ${applicationName}";
+"Включи Windows в ${applicationName}" = "Turn on Windows in ${applicationName}";
+"Поставь ${applicationName} на паузу" = "Pause ${applicationName}";
+"Выключи Windows в ${applicationName}" = "Shut down Windows in ${applicationName}";
+"Сделай снимок ${applicationName}" = "Take a snapshot in ${applicationName}";
+"Сделай резервную копию ${applicationName}" = "Back up ${applicationName}";

@@ -23,6 +23,7 @@ cp AppIcon.icns "$app/Contents/Resources/"
 # Английский для всех систем, кроме русских. Русский словарь — те же ключи: без него macOS взяла бы английский.
 cp -R Localization/en.lproj Localization/ru.lproj "$app/Contents/Resources/"
 sed -E 's/^("([^"\\]|\\.)*") = .*$/\1 = \1;/' Localization/en.lproj/Localizable.strings > "$app/Contents/Resources/ru.lproj/Localizable.strings"
+sed -E 's/^("([^"\\]|\\.)*") = .*$/\1 = \1;/' Localization/en.lproj/AppShortcuts.strings > "$app/Contents/Resources/ru.lproj/AppShortcuts.strings"
 [ "$id" = okno ] || echo "\"Open in Windows$suffix\" = \"Открыть в Windows$suffix\";" > "$app/Contents/Resources/ru.lproj/ServicesMenu.strings"
 plutil -lint -s "$app"/Contents/Resources/*.lproj/*.strings
 cat > "$app/Contents/Info.plist" <<P
@@ -53,6 +54,8 @@ cat > "$app/Contents/Info.plist" <<P
 <key>NSServices</key><array><dict><key>NSMenuItem</key><dict><key>default</key><string>Open in Windows$suffix</string></dict><key>NSMessage</key><string>openInWindows</string><key>NSPortName</key><string>$name</string><key>NSSendFileTypes</key><array><string>public.item</string></array><key>NSRequiredContext</key><dict/></dict></array>
 </dict></plist>
 P
+# Описание команд для «Команд», Spotlight и Siri. Xcode делает его сам, а при сборке через SwiftPM его нет.
+sh build-intents.sh "$app/Contents/Resources"
 # Значок «Пуск» для Dock.
 start="$app/Contents/Resources/Start.app/Contents"
 mkdir -p "$start/MacOS" "$start/Resources"

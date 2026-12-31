@@ -18,7 +18,8 @@ final class Store: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private let server = AgentServer()
     private var activity: NSObjectProtocol?
-    private let root: URL
+    let root: URL
+    lazy var backups = Backups(self)
 
     init() {
         root = ProcessInfo.processInfo.environment["OKNO_HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -41,10 +42,14 @@ final class Store: ObservableObject {
         }
         Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.pauseIdle() } }
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkGraphics() } }
-        Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.snapshotDaily() } }
+        Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.snapshotDaily(); self?.backups.runDue() } }
         let disks = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             disks.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sessions.values.forEach { $0.refreshVolumes() } } }
+        }
+        // Подключили диск с копиями: вдруг копию давно пора сделать.
+        disks.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self?.vms.forEach { self?.backups.reload($0) }; self?.backups.runDue() } }
         }
         disks.addObserver(forName: NSWorkspace.willUnmountNotification, object: nil, queue: .main) { [weak self] note in
             let url = note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
@@ -96,6 +101,38 @@ final class Store: ObservableObject {
         vm.driversISO = vm.driversISO ?? pick { $0.hasPrefix("virtio-win") }
     }
 
+    // MARK: Программы на главном окне
+
+    private var programs: [UUID: ProgramCache] = [:]
+    func cache(_ vm: VMConfig) -> ProgramCache {
+        if let known = programs[vm.id] { return known }
+        let new = ProgramCache(paths(vm).programs)
+        programs[vm.id] = new
+        return new
+    }
+    func apps(_ vm: VMConfig) -> [GuestApp] { sessions[vm.id].map { $0.apps.isEmpty ? cache(vm).apps : $0.apps } ?? cache(vm).apps }
+    func icon(_ app: GuestApp, _ vm: VMConfig) -> NSImage? { sessions[vm.id]?.icons[app.path] ?? cache(vm).icon(app.path) }
+    /// Закреплённые, потом программы со значками на Mac, потом недавние.
+    func home(_ vm: VMConfig, _ count: Int) -> [GuestApp] {
+        var seen = Set<String>()
+        let known = apps(vm), programs = known.filter { !$0.isExtra }
+        let chosen = ((vm.favorites ?? []) + vm.pinned + vm.recent).map { GuestApp.known($0, in: known) } + programs.filter { !$0.isSystem } + programs.filter(\.isSystem)
+        return Array(chosen.filter { seen.insert($0.path.lowercased()).inserted }.prefix(count))
+    }
+    func isFavorite(_ app: GuestApp, _ vm: VMConfig) -> Bool { vm.favorites?.contains { $0.path == app.path } ?? false }
+    func toggleFavorite(_ app: GuestApp, _ vm: VMConfig) { change(vm) { $0.favorites = Self.toggled($0.favorites, app) } }
+    func toggleStart(_ app: GuestApp, _ vm: VMConfig) { change(vm) { $0.startApps = Self.toggled($0.startApps, app) } }
+    private static func toggled(_ list: [Launcher]?, _ app: GuestApp) -> [Launcher] {
+        let all = list ?? []
+        return all.contains { $0.path == app.path } ? all.filter { $0.path != app.path } : all + [Launcher(name: app.name, path: app.path)]
+    }
+    func change(_ vm: VMConfig, _ work: (inout VMConfig) -> Void) {
+        guard var new = vms.first(where: { $0.id == vm.id }) else { return }
+        work(&new)
+        save(new)
+    }
+    func isTemporary(_ vm: VMConfig) -> Bool { temporary.contains(vm.id) && state(vm) != .off }
+
     func paths(_ vm: VMConfig) -> VMPaths { VMPaths(root: root, id: vm.id) }
     func state(_ vm: VMConfig) -> RunState { states[vm.id] ?? .off }
     var hasRunning: Bool { !processes.isEmpty }
@@ -109,7 +146,7 @@ final class Store: ObservableObject {
         loading = nil
     }
 
-    private func load() {
+    func load() {
         let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         vms = folders.compactMap {
             guard let data = try? Data(contentsOf: $0.appendingPathComponent("config.json")) else { return nil }
@@ -319,7 +356,18 @@ final class Store: ObservableObject {
             if address.host == "state", text == "quit" { quitWhenOff() }
             if address.host == "state", text == "wake" { sessions.values.forEach { $0.macWoke() } }
             if address.host == "key", let action = HotAction(rawValue: text) { perform(action) }
+            if address.host == "backup", let vm = vms.first {
+                if text == "restore", let copy = backups.copies[vm.id]?.first { backups.restore(copy, of: vm) }
+                else { change(vm) { $0.backup = BackupPlan(folder: text) }; if let new = vms.first(where: { $0.id == vm.id }) { backups.create(new) } }
+            }
             if address.host == "center" { ControlCenter.debugWindow(self, text) }
+            if address.host == "create" { ControlCenter.debugWindow(CreateView { _ in }.environmentObject(self), text) }
+            if address.host == "settings" { NotificationCenter.default.post(name: .debugSettings, object: text) }
+            if address.host == "shot", let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }), let view = window.contentView?.superview,
+               let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: image)
+                try? image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: text))
+            }
             for (id, session) in sessions {
                 if address.host == "agent", let m = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] { session.ask(m) }
                 if address.host == "mode", let mode = ViewMode(rawValue: text) { session.setMode(mode) }
@@ -412,7 +460,7 @@ final class Store: ObservableObject {
     private func snapshotDaily() { vms.filter { state($0) != .off }.forEach(snapshotDaily) }
     private func snapshotDaily(_ vm: VMConfig) {
         guard vm.dailySnapshots > 0, !vm.installing, !temporary.contains(vm.id), snapshotting.insert(vm.id).inserted else { return }
-        let socket = paths(vm).socket.path, keep = vm.dailySnapshots, folder = paths(vm).folder
+        let socket = paths(vm).socket.path, keep = vm.dailySnapshots, folder = paths(vm).folder, session = sessions[vm.id]
         Task {
             defer { snapshotting.remove(vm.id) }
             do {
@@ -423,6 +471,7 @@ final class Store: ObservableObject {
                     if plan.create {
                         let free = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
                         guard free > 20 << 30 else { throw OknoError("Ежедневный снимок пропущен: на Mac меньше 20 ГБ свободного места.") }
+                        await session?.flush()
                         try LiveSnapshots.create(LiveSnapshots.prefix + Self.stamp(), socket: socket)
                     }
                     for old in plan.delete { try LiveSnapshots.delete(old.name, socket: socket) }
@@ -474,7 +523,7 @@ final class Store: ObservableObject {
         var server: SharedFolderServer?
         let engine = vm.accelerated && (!vm.installing || !vm.isWindows) ? Engine3D.bundled : nil
         do {
-            try AnswerFile.refresh(for: vm, paths: paths, gpu: engine?.driver)
+            try AnswerFile.refresh(for: vm, paths: paths, gpu: engine?.driver, graphics: vm.vulkan ? engine?.graphics : nil)
             if vm.isWindows, !vm.shares.isEmpty, SharedFolderServer.isAvailable {
                 server = try SharedFolderServer(folders: vm.shares, folder: paths.shares)
             }
@@ -508,8 +557,12 @@ final class Store: ObservableObject {
             states[vm.id] = .running
             started[vm.id] = Date()
             sessions[vm.id] = try Session(vm: vm, socket: paths.display.path, shares: server, is3D: engine != nil, mode: mode) { [weak self] in self?.error = $0 }
+            sessions[vm.id]?.diskVersion = vm.isWindows ? AnswerFile.version(on: paths) : ""
             let id = vm.id
             sessions[id]?.agentSocket = paths.guestAgent.path
+            if vm.isWindows { sessions[id]?.cache = cache(vm) }
+            // Кнопки и подписи главного окна зависят от связи с Windows, а сеанс они не наблюдают.
+            sessions[id]?.linked = { [weak self] in self?.objectWillChange.send() }
             sessions[id]?.closed = { [weak self] in self?.windowClosed(id) }
             sessions[id]?.wake = { [weak self] in self?.wake(id) }
             sessions[id]?.screenChosen = { [weak self] size, scale, coherence in
@@ -690,7 +743,13 @@ final class Store: ObservableObject {
     }
 
     func startAutomatic() {
-        vms.filter(\.startsWithApp).forEach { start($0) }
+        for vm in vms where vm.startsWithApp {
+            let apps = vm.startApps ?? []
+            // Программы, открытые при входе в Mac, нужны без рабочего стола Windows вокруг.
+            start(vm, mode: apps.isEmpty ? nil : .coherence) { session in apps.forEach { session.launch(path: $0.path) } }
+        }
+        vms.forEach { try? FileManager.default.removeItem(at: paths($0).folder.appendingPathComponent("backup.tmp")); backups.reload($0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 600) { [weak self] in self?.backups.runDue() }   // запуску Windows копия мешать не должна
         // Остатки сборки, которую прервал выход из Okno.
         for old in (try? FileManager.default.contentsOfDirectory(at: imagesFolder, includingPropertiesForKeys: nil)) ?? [] where old.lastPathComponent.hasPrefix("build-") {
             try? FileManager.default.removeItem(at: old)
@@ -802,6 +861,7 @@ final class Store: ObservableObject {
         guard let qemu, off || action != "-a" else { return }
         if temporary.contains(vm.id), !off { error = String(localized: "Windows запущена без сохранения изменений, снимок не сохранится."); return }
         let paths = paths(vm)
+        if !off, action == "-c" { await sessions[vm.id]?.flush() }
         await background(String(localized: "Работаю со снимком…")) {
             if off { try qemu.snapshot(action, name, paths: paths) }
             else if action == "-c" { try LiveSnapshots.create(name, socket: paths.socket.path) }

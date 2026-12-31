@@ -5,7 +5,8 @@ import json, pathlib, plistlib, re, subprocess, sys
 root = pathlib.Path(__file__).resolve().parent
 russian = re.compile("[А-Яа-яЁё]")
 # Хранятся на диске или сравниваются, поэтому одинаковы на всех языках.
-fixed = {"Авто ", "администратор", "гость", "local.okno.app/Из Windows"}
+fixed = {"Авто ", "администратор", "гость", "local.okno.app/Из Windows",
+         "удалить ", "удаление ", "деинсталл", "руководство пользователя"}
 
 def table(path):
     data = subprocess.run(["plutil", "-convert", "xml1", "-o", "-", path], check=True, capture_output=True).stdout
@@ -41,6 +42,9 @@ def specs(text):
 def shape(key): return spec.sub("§", key).replace("%%", "%")
 
 keys, errors = {}, []
+# Фразы для Siri и «Команд» лежат в своём словаре, а подстановка в них записана как ${имя}.
+phrases = table(root / "Localization/en.lproj/AppShortcuts.strings")
+commands = {re.sub(r"\$\{\w+\}", "§", key) for key in [*phrases, *(k for k in table(root / "Localization/en.lproj/Localizable.strings") if "${" in k)]}
 for file in sorted(pathlib.Path(sys.argv[1]).glob("*/*.stringsdata")):
     data = json.loads(file.read_text())
     source = pathlib.Path(data["source"])
@@ -51,6 +55,7 @@ for file in sorted(pathlib.Path(sys.argv[1]).glob("*/*.stringsdata")):
     lines = source.read_text().split("\n")
     for line, text in literals(source.read_text()):
         if not russian.search(text) or text in fixed or "#include" in text or "debugLog(" in lines[line - 1]: continue
+        if source.name == "Commands.swift" and text in commands: continue
         if not any(abs(line - l) <= 3 for l in here.get(text, [])):
             errors.append(f"не переводится: {source.relative_to(root)}:{line}: {text!r}")
 
@@ -63,6 +68,6 @@ for key, where in keys.items():
 for key, value in en.items():
     if specs(key) != specs(value): errors.append(f"подстановки не совпадают: {key!r} → {value!r}")
     if russian.search(value): errors.append(f"перевод на русском: {value!r}")
-    if key not in keys: errors.append(f"лишний перевод: {key!r}")
+    if key not in keys and "${" not in key: errors.append(f"лишний перевод: {key!r}")
 print("\n".join(errors) if errors else f"Переводы в порядке: {len(en)}")
 sys.exit(bool(errors))

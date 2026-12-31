@@ -16,7 +16,7 @@ public func debugLog(_ text: @autoclosure () -> String) {
 
 public enum Shell {
     @discardableResult
-    public static func run(_ tool: String, _ args: [String], input: String? = nil, stop: Stop? = nil) throws -> Data {
+    public static func run(_ tool: String, _ args: [String], input: String? = nil, stop: Stop? = nil, output: ((String) -> Void)? = nil) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = args
@@ -36,7 +36,10 @@ public enum Shell {
             try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8))
             try? stdin.fileHandleForWriting.close()
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        var data = Data()
+        if let output {
+            while case let part = pipe.fileHandleForReading.availableData, !part.isEmpty { output(String(decoding: part, as: UTF8.self)) }
+        } else { data = pipe.fileHandleForReading.readDataToEndOfFile() }
         process.waitUntilExit()
         if stop?.stopped == true { throw CancellationError() }
         guard process.terminationStatus == 0 else {

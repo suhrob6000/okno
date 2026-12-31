@@ -87,11 +87,22 @@ public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
     public var sharedFolders: [SharedFolder]?
     /// Новые настройки хранятся как необязательные: так читаются машины прежних версий.
     public var acceleration: Bool?
+    public var vulkanGL: Bool?
     public var closing: CloseAction?
     public var autostart: Bool?
     public var idleMinutes: Int?
     public var color: Int?
     public var snapshotsKept: Int?
+    public var backup: BackupPlan?
+    /// Когда закончилась последняя копия: диск с ней может быть отключён.
+    public var lastBackup: Date?
+    /// Программы, закреплённые наверху главного окна.
+    public var favorites: [Launcher]?
+    /// Программы, которые открываются сами, когда Windows запускается вместе с Okno.
+    public var startApps: [Launcher]?
+    public var pinch: Bool?
+    /// Щипок на трекпаде меняет масштаб в программах Windows, как Ctrl с колесом.
+    public var pinchZooms: Bool { get { pinch ?? true } set { pinch = newValue } }
     public var toasts: Bool?
     public var protected: Bool?
     public var bridge: Bool?
@@ -167,6 +178,8 @@ public struct VMConfig: Codable, Identifiable, Hashable, Sendable {
         get { acceleration ?? true }
         set { acceleration = newValue }
     }
+    /// Vulkan и OpenGL для программ Windows. Работает только вместе с ускорением 3D.
+    public var vulkan: Bool { get { vulkanGL ?? true } set { vulkanGL = newValue } }
     public var onClose: CloseAction {
         get { closing ?? .keep }
         set { closing = newValue }
@@ -213,6 +226,8 @@ public struct VMPaths: Sendable {
     public var log: URL { folder.appendingPathComponent("qemu.log") }
     /// Путь к unix-сокету ограничен 104 байтами, поэтому он во временной папке.
     public var socket: URL { temporary("qmp") }
+    /// Список программ и их значки: видны и пока Windows выключена.
+    public var programs: URL { folder.appendingPathComponent("programs", isDirectory: true) }
     public var display: URL { temporary("vnc") }
     public var shares: URL { temporary("smb") }
     public var network: URL { temporary("net") }

@@ -25,11 +25,26 @@ public struct Engine3D: Sendable {
     public var driver: URL { folder.appendingPathComponent("driver") }
     func library(_ name: String) -> String { folder.appendingPathComponent("Frameworks/\(name).framework/Versions/A/\(name)").path }
 
+    /// Vulkan гостя выполняет KosmicKrisp поверх Metal 4, а он есть с macOS 26.
+    public var hasVulkan: Bool {
+        guard #available(macOS 26, *) else { return false }
+        return FileManager.default.isReadableFile(atPath: vulkanDriver)
+    }
+    /// Файлы Vulkan и OpenGL, которые Okno ставит в Windows.
+    public var graphics: URL? {
+        let folder = folder.appendingPathComponent("graphics")
+        return hasVulkan && FileManager.default.fileExists(atPath: folder.appendingPathComponent("vulkan_okno.dll").path) ? folder : nil
+    }
+    private var vulkanDriver: String { share + "/vulkan/kosmickrisp.json" }
+    private var vulkan: [String: String] {
+        hasVulkan ? ["VKR_VULKAN_LIBRARY_PATH": library("vulkan.1"), "VK_DRIVER_FILES": vulkanDriver] : [:]
+    }
+
     public func environment(cache: URL) -> [String: String] {
         let dxmt = library("dxmt-native")
         return ["ANGLE_DEFAULT_PLATFORM": "metal", "RENDER_SERVER_EXEC_PATH": renderServer, "NPT_BACKEND": "dxmt",
                 "NPT_D3D11_LIBRARY_PATH": dxmt, "NPT_D3D12_LIBRARY_PATH": dxmt, "NPT_DXGI_LIBRARY_PATH": dxmt,
-                "DXMT_SHADER_CACHE_PATH": cache.path, "DXMT_LOG_LEVEL": "error"]
+                "DXMT_SHADER_CACHE_PATH": cache.path, "DXMT_LOG_LEVEL": "error"].merging(vulkan) { a, _ in a }
     }
 }
 
@@ -74,7 +89,7 @@ public struct QEMU: Sendable {
             // Размер окна SPICE передаёт видеокарте только при подключённом агенте. Его роль играет
             // второй порт платы: Windows им не пользуется. Мышь при этом остаётся планшетом USB.
             ["-L", engine.share,
-             "-device", (vm.isWindows ? "virtio-ramfb-gl,hostmem=8G,blob=true,neptune=true" : "virtio-gpu-gl-pci") + ",refresh_rate=\(refresh * 1000)" + size,
+             "-device", (vm.isWindows ? "virtio-ramfb-gl,hostmem=8G,blob=true,neptune=true" + (vm.vulkan && engine.hasVulkan ? ",venus=true" : "") : "virtio-gpu-gl-pci") + ",refresh_rate=\(refresh * 1000)" + size,
              "-spice", "unix=on,addr=\(e(paths.display)),disable-ticketing=on,image-compression=off,playback-compression=off,streaming-video=off,agent-mouse=off,gl=es",
              "-chardev", "spicevmc,id=vdagent,name=vdagent"]
                 + (vm.isWindows ? ["-serial", "null", "-serial", "chardev:vdagent"] : ["-device", "virtio-serial-pci", "-device", "virtserialport,chardev=vdagent,name=com.redhat.spice.0"])
